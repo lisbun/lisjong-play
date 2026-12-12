@@ -151,6 +151,10 @@ The table is oriented with the fixed EAST seat at the bottom so it does not rota
 
 ## RiichiLab live viewer
 
+> **Launching the Tk or browser viewer can enter a ranked game.** Before either command, obtain approval for the actual deployment and any acquisition. Verify installed revisions against the pins, the selected profile and its resolved Policy factory/configuration, native compatibility, protocol and log publication terms. Stop if any are unknown. Pause and close affect presentation only.
+
+For example, the [pinned Arena profile](https://github.com/lisbun/lisjong-arena/blob/fe3f349a30e5c31c21d314a5025e53fae0b19a03/src/lisjong_arena/riichilab/profile.py) maps `lisjong-dev` to `MechanismRiichiDefenseYakuhaiCallPolicy`. The same name on another revision can select a different player. A profile name, Stable or Development label is insufficient to identify a deployment. See [operating criteria](https://github.com/lisbun/lisjong-project/issues/84). Never expose credentials.
+
 A live RiichiLab **ranked** hanchan can be watched on the same board while `lisjong-arena` plays it.
 
 Before an important smoke or any network run, verify that the installed internal
