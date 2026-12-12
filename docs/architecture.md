@@ -297,6 +297,8 @@ Round results and the final scores / ranking reuse `render_round_completion()` a
 
 ## RiichiLab live boundary
 
+The read-only boundary covers presentation. Launching either viewer can start ranked play. Apply the [pre-launch checks](../README.md#riichilab-live-viewer) to the installed pins, profile and resolved player. Arena owns execution and records. AI owners retain decision semantics. Future Learning integration is undecided and must preserve these boundaries.
+
 RiichiLab live viewer is a read-only presentation source over a **live RiichiLab ranked hanchan** executed by `lisjong-arena`. It presents only what lisjong itself can see while playing.
 
 ```text
