@@ -18,10 +18,12 @@ from lisjong_play.gui_model import (
     build_gui_board_view,
 )
 from lisjong_play.gui_progress import (
+    AddedTileTracker,
     GuiProgress,
     GuiProgressError,
     apply_gui_progress,
     build_gui_progress,
+    build_opening_board,
     tile_label_key,
 )
 from lisjong_play.renderer import UnsupportedDeliveryItemError
@@ -119,6 +121,102 @@ class ProgressReductionTest(unittest.TestCase):
         )
 
 
+class OpeningBoardTest(unittest.TestCase):
+    discards = (
+        GuiProgress("discard", "P2", tile="9s"),
+        GuiProgress("discard", "P3", tile="8s"),
+    )
+
+    def after(self, *facts: GuiProgress, **changes: object) -> GuiBoardView:
+        shown = board(live_wall_remaining=60, active_position="bottom", **changes)
+        for fact in facts:
+            shown = apply_gui_progress(shown, fact)
+        return shown
+
+    def test_the_table_before_the_first_discards_is_rebuilt(self) -> None:
+        opening = build_opening_board(
+            replace(self.after(*self.discards), drawn_tile="中"), self.discards
+        )
+
+        assert opening is not None
+        self.assertEqual([(), ()], [seat_of(opening, n).river for n in ("P2", "P3")])
+        self.assertEqual(("1m", "5m", "5mr"), opening.hand_tiles)
+        self.assertEqual(
+            (None, None, None),
+            (opening.drawn_tile, opening.live_wall_remaining, opening.active_position),
+        )
+
+    def test_an_indicator_turned_meanwhile_is_not_shown_yet(self) -> None:
+        kan = GuiProgress(
+            "kan_confirmed", "P2", meld=GuiMeldView("暗槓", ("1p",) * 4, None, None)
+        )
+        dora = GuiProgress("dora", "P2", tile="7p")
+        opening = build_opening_board(
+            self.after(kan, dora, dora_indicators=("3p",)), (kan, dora)
+        )
+
+        assert opening is not None
+        self.assertEqual(("3p",), opening.dora_indicators)
+        self.assertEqual((), seat_of(opening, "P2").melds)
+
+    def test_facts_that_do_not_lead_to_the_board_are_not_guessed_from(self) -> None:
+        actual = self.after(*self.discards)
+        call = GuiProgress(
+            "call", "P4", meld=GuiMeldView("ポン", ("1s",) * 3, "P2", "1s")
+        )
+        for facts in (
+            self.discards[:1],
+            (*self.discards, call),
+            (GuiProgress("dora", "P2", tile="7p"),) * 9,
+        ):
+            with self.subTest(facts=facts):
+                self.assertIsNone(build_opening_board(actual, facts))
+
+
+class AddedTileTest(unittest.TestCase):
+    kakan = GuiMeldView("加槓", ("5m", "5m", "5m", "5mr"), "P2", "5m")
+
+    def board(self) -> GuiBoardView:
+        value = board()
+        return replace(
+            value,
+            seats=tuple(
+                replace(seat, melds=(self.kakan,)) if seat.name == "P3" else seat
+                for seat in value.seats
+            ),
+        )
+
+    def added(self, *facts: GuiProgress) -> str | None:
+        tracker = AddedTileTracker()
+        for fact in facts:
+            tracker.observe(fact)
+        return seat_of(tracker.annotate(self.board()), "P3").melds[0].added_tile
+
+    def test_the_added_tile_follows_from_the_pon_and_the_kan(self) -> None:
+        kan = GuiProgress("kan_confirmed", "P3", meld=self.kakan)
+        for held, added in (("5m", "5mr"), ("5mr", "5m")):
+            pon = GuiMeldView("ポン", ("5m", "5m", held), "P2", "5m")
+            with self.subTest(added=added):
+                self.assertEqual(
+                    added, self.added(GuiProgress("call", "P3", meld=pon), kan)
+                )
+
+    def test_the_added_tile_stays_unknown_without_both_facts(self) -> None:
+        kan = GuiProgress("kan_confirmed", "P3", meld=self.kakan)
+        pon = GuiMeldView("ポン", ("5m", "5m", "5mr"), "P2", "5m")
+        self.assertIsNone(self.added(kan))
+        self.assertIsNone(self.added(GuiProgress("call", "P3", meld=pon)))
+        self.assertIsNone(self.added(GuiProgress("call", "P4", meld=pon), kan))
+
+    def test_nothing_is_carried_into_the_next_round(self) -> None:
+        tracker = AddedTileTracker()
+        pon = GuiMeldView("ポン", ("5m", "5m", "5mr"), "P2", "5m")
+        tracker.observe(GuiProgress("call", "P3", meld=pon))
+        tracker.observe(GuiProgress("kan_confirmed", "P3", meld=self.kakan))
+        tracker.clear()
+        self.assertEqual(self.board(), tracker.annotate(self.board()))
+
+
 class WholeMatchReductionTest(unittest.TestCase):
     """実際の半荘で、途中経過と正規盤面の公開情報・自分の手牌を突き合わせる。"""
 
@@ -126,6 +224,7 @@ class WholeMatchReductionTest(unittest.TestCase):
         rng = random.Random(seed)
         shown: GuiBoardView | None = None
         kinds: set[str] = set()
+        early: list[GuiProgress] = []
 
         def select(
             observation: SeatObservation, options: tuple[ActionDescriptor, ...]
@@ -139,6 +238,10 @@ class WholeMatchReductionTest(unittest.TestCase):
                     self.assertEqual(expected.river, seat.river)
                     self.assertEqual(expected.melds, seat.melds)
                     self.assertEqual(expected.riichi, seat.riichi)
+            elif early:
+                self.assertIsNotNone(build_opening_board(actual, early))
+                kinds.add("opening")
+                early.clear()
             shown = actual
             views = build_gui_action_views(options)
             eager = [v.option_index for v in views if v.kind in ("call", "riichi")]
@@ -151,11 +254,14 @@ class WholeMatchReductionTest(unittest.TestCase):
             for item in batch:
                 if isinstance(item, RoundCompletionFact):
                     shown = None
+                    early.clear()
                 elif isinstance(item, RoundProgressFact):
                     progress = build_gui_progress(item)
                     kinds.add(progress.kind)
                     if shown is not None:
                         shown = apply_gui_progress(shown, progress)
+                    else:
+                        early.append(progress)
 
         _run_session(
             seed=seed,
@@ -169,7 +275,9 @@ class WholeMatchReductionTest(unittest.TestCase):
     def test_every_snapshot_equals_the_reduced_progress(self) -> None:
         kinds = self.check_match(4)
 
-        self.assertLessEqual({"discard", "call", "kan_confirmed", "dora"}, kinds)
+        self.assertLessEqual(
+            {"discard", "call", "kan_confirmed", "dora", "opening"}, kinds
+        )
 
 
 if __name__ == "__main__":

@@ -23,6 +23,7 @@ from lisjong_engine.observation import ObservationDecisionKind, SeatObservation
 from lisjong_engine.public_state import (
     PublicDiscard,
     PublicMeld,
+    PublicMeldType,
     PublicRiichiStatus,
     PublicTile,
 )
@@ -58,6 +59,7 @@ _DECISION_LABELS = {
     ObservationDecisionKind.KAKAN_REACTION: "加槓への反応",
     ObservationDecisionKind.ANKAN_REACTION: "暗槓への反応",
 }
+KAKAN_LABEL = format_meld_type(PublicMeldType.KAKAN)
 RIICHI_PENDING_LABEL = "宣言中"
 RIICHI_ESTABLISHED_LABEL = "立直"
 _RIICHI_LABELS = {
@@ -88,12 +90,17 @@ class GuiRiverTile:
 
 @dataclass(frozen=True)
 class GuiMeldView:
-    """1件のpublic meld表示。"""
+    """1件のpublic meld表示。
+
+    `added_tile`は加槓で加えた牌。副露そのものには含まれない情報なので、
+    順番に届いた事実から分かるときだけ`AddedTileNotes`が書き添える。
+    """
 
     type_label: str
     tiles: tuple[str, ...]
     from_seat: str | None
     called_tile: str | None
+    added_tile: str | None = None
 
 
 @dataclass(frozen=True)
@@ -178,6 +185,49 @@ def build_gui_meld_view(meld: PublicMeld) -> GuiMeldView:
             format_tile(meld.called_tile) if meld.called_tile is not None else None
         ),
     )
+
+
+class AddedTileNotes:
+    """加槓で加えた牌を1局分覚え、盤面の副露へ書き添える。
+
+    副露には4枚の組しかなく、赤牌を含むとどれを加えたか分からない。盤面同士の
+    差分からは推測せず、加槓の通知や記録された選択から分かった牌だけを使う。
+    """
+
+    def __init__(self) -> None:
+        self._added: dict[tuple[str, str], str] = {}
+
+    def clear(self) -> None:
+        self._added.clear()
+
+    def note(self, seat_name: str, tile: str) -> None:
+        self._added[(seat_name, tile.removesuffix("r"))] = tile
+
+    def annotate(self, board: GuiBoardView) -> GuiBoardView:
+        if not self._added:
+            return board
+        return replace(
+            board,
+            seats=tuple(
+                replace(
+                    seat,
+                    melds=tuple(self._annotated(seat.name, m) for m in seat.melds),
+                )
+                for seat in board.seats
+            ),
+        )
+
+    def _annotated(self, seat_name: str, meld: GuiMeldView) -> GuiMeldView:
+        if meld.type_label != KAKAN_LABEL or meld.called_tile is None:
+            return meld
+        added = self._added.get((seat_name, meld.called_tile.removesuffix("r")))
+        if added is None:
+            return meld
+        others = list(meld.tiles)
+        others.remove(meld.called_tile)
+        if added not in others:
+            raise GuiProjectionError(f"added tile is not in the kakan: {added}")
+        return replace(meld, added_tile=added)
 
 
 def _position(seat: Seat, viewer_seat: Seat) -> TablePosition:

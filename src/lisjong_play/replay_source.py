@@ -22,7 +22,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from lisjong_play.gui_model import GuiBoardView
+from lisjong.policy_contract import KakanAction
+
+from lisjong_play.gui_model import AddedTileNotes, GuiBoardView, GuiProjectionError
 from lisjong_play.policy_input_board import ROUND_WIND_LABELS as _ROUND_WIND_LABELS
 from lisjong_play.policy_input_board import SEAT_NAMES as _SEAT_NAMES
 from lisjong_play.policy_input_board import (
@@ -296,7 +298,7 @@ def build_timeline(record: Any) -> ReplayTimeline:
         return _build_timeline(record)
     except ReplayLoadError:
         raise
-    except PolicyInputProjectionError as error:
+    except (PolicyInputProjectionError, GuiProjectionError) as error:
         raise ReplayLoadError(str(error)) from error
 
 
@@ -306,6 +308,7 @@ def _build_timeline(record: Any) -> ReplayTimeline:
     group_identities: list[tuple[str, int, int, int]] = []
     group_bounds: list[list[int]] = []
     previous_identity: tuple[str, int, int, int] | None = None
+    added_tiles = AddedTileNotes()
 
     for step in inspection.step_observations:
         for decision in step.seat_decisions:
@@ -320,20 +323,26 @@ def _build_timeline(record: Any) -> ReplayTimeline:
             if previous_identity is None or identity != previous_identity:
                 group_identities.append(identity)
                 group_bounds.append([len(frames), len(frames)])
+                added_tiles.clear()
                 previous_identity = identity
             group_bounds[-1][1] = len(frames)
+            selected = decision.decision_trace.selected_action
             frames.append(
                 ReplayFrame(
                     index=len(frames),
                     round_index=len(group_identities) - 1,
                     step_ordinal=int(step.step_ordinal),
                     seat=_seat_index(decision.seat),
-                    board=_board_view(
-                        policy_input,
-                        _action_label(decision.decision_trace.selected_action),
+                    board=added_tiles.annotate(
+                        _board_view(policy_input, _action_label(selected))
                     ),
                 )
             )
+            if isinstance(selected, KakanAction):
+                # 記録された選択から、以後の盤面に現れる加槓の牌が分かる。
+                added_tiles.note(
+                    seat_name(policy_input.self_seat), tile_label(selected.added_tile)
+                )
 
     if not frames:
         raise ReplayLoadError("record contains no replayable decision")

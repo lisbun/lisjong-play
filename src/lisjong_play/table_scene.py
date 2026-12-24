@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from typing import Literal, TypeAlias
 
 from lisjong_play.gui_model import (
+    KAKAN_LABEL,
     RIICHI_ESTABLISHED_LABEL,
     TABLE_POSITIONS,
     ActionKind,
@@ -610,7 +611,8 @@ class _SceneBuilder:
         """副露1組の`(s, 内側へのずれ, label, 横向きか)`と全長。
 
         鳴いた牌を横に倒し、その位置で誰から鳴いたかを示す
-        (左端=上家、中=対面、右端=下家)。加槓の4枚目は横の牌へ重ねる。
+        (左端=上家、中=対面、右端=下家)。加槓で加えた牌は横の牌へ重ねる。どの
+        牌を加えたか分からないときは、赤牌を元のポンの側へ置く。
         """
         tiles: list[str | None] = list(meld.tiles)
         if meld.from_seat is None or meld.called_tile is None:
@@ -626,9 +628,11 @@ class _SceneBuilder:
 
         tiles.remove(meld.called_tile)
         added: str | None = None
-        stacked = meld.type_label == "加槓"
+        stacked = meld.type_label == KAKAN_LABEL
         if stacked:
-            added = tiles.pop()
+            # 赤牌は並び順の最後にあるため、先頭は通常牌になる。
+            added = tiles[0] if meld.added_tile is None else meld.added_tile
+            tiles.remove(added)
         own = TABLE_POSITIONS.index(seat.position)
         source_position = self.names.get(meld.from_seat)
         if source_position is None:

@@ -6,6 +6,7 @@ import unittest
 from dataclasses import asdict, fields
 
 from lisjong_play.gui_model import (
+    KAKAN_LABEL,
     RIICHI_ESTABLISHED_LABEL,
     TABLE_POSITIONS,
     GuiBoardView,
@@ -40,11 +41,12 @@ class SharedGeometryTest(unittest.TestCase):
         values = json.loads(literal.group(1))
 
         self.assertEqual(RIICHI_ESTABLISHED_LABEL, values.pop("riichiEstablished"))
+        self.assertEqual(KAKAN_LABEL, values.pop("kakan"))
         self.assertEqual(TABLE_PROPORTIONS, values)
 
     def test_the_script_uses_only_defined_proportions(self) -> None:
         used = set(re.findall(r"\bP\.(\w+)", BOARD_SCRIPT))
-        self.assertLessEqual(used, {*TABLE_PROPORTIONS, "riichiEstablished"})
+        self.assertLessEqual(used, {*TABLE_PROPORTIONS, "riichiEstablished", "kakan"})
 
     def test_no_placeholder_is_left_in_the_shared_parts(self) -> None:
         for name, text in (("css", BOARD_CSS), ("script", BOARD_SCRIPT)):

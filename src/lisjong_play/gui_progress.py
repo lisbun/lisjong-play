@@ -7,6 +7,7 @@ AIの打牌や鳴きを1手ずつ見せるための、表示専用の途中経�
 """
 
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import Literal
 
@@ -25,8 +26,10 @@ from lisjong_engine.round_progress import (
 
 from lisjong_play.formatting import format_meld_type, format_seat, format_tile
 from lisjong_play.gui_model import (
+    KAKAN_LABEL,
     RIICHI_ESTABLISHED_LABEL,
     RIICHI_PENDING_LABEL,
+    AddedTileNotes,
     GuiBoardView,
     GuiMeldView,
     GuiRiverTile,
@@ -47,7 +50,6 @@ ProgressKind = Literal[
     "dora",
 ]
 
-_KAKAN_LABEL = format_meld_type(PublicMeldType.KAKAN)
 _PON_LABEL = format_meld_type(PublicMeldType.PON)
 _ANNOUNCEMENTS = {"daiminkan": "カン", "ankan": "カン", "kakan": "カン"}
 _SUIT_ORDER = {"m": 0, "p": 1, "s": 2}
@@ -199,7 +201,7 @@ def _apply_kan(board: GuiBoardView, progress: GuiProgress) -> GuiBoardView:
     seat = _seat(board, progress.seat)
     melds = list(seat.melds)
     used = Counter(meld.tiles)
-    if meld.type_label == _KAKAN_LABEL:
+    if meld.type_label == KAKAN_LABEL:
         for index, existing in enumerate(melds):
             if existing.type_label == _PON_LABEL and not Counter(
                 existing.tiles
@@ -243,3 +245,72 @@ def apply_gui_progress(board: GuiBoardView, progress: GuiProgress) -> GuiBoardVi
     else:
         seat = replace(seat, riichi="")
     return _with_seat(board, seat)
+
+
+class AddedTileTracker:
+    """ポンと加槓の通知を順に受け取り、加えた牌を`AddedTileNotes`へ記す。"""
+
+    def __init__(self) -> None:
+        self._notes = AddedTileNotes()
+        self._pons: dict[tuple[str, str], Counter[str]] = {}
+
+    def clear(self) -> None:
+        self._notes.clear()
+        self._pons.clear()
+
+    def observe(self, progress: GuiProgress) -> None:
+        meld = progress.meld
+        if meld is None or meld.called_tile is None:
+            return
+        key = (progress.seat, meld.called_tile.removesuffix("r"))
+        if progress.kind == "call" and meld.type_label == _PON_LABEL:
+            self._pons[key] = Counter(meld.tiles)
+        elif progress.kind == "kan_confirmed" and key in self._pons:
+            added = list((Counter(meld.tiles) - self._pons[key]).elements())
+            if len(added) == 1:
+                self._notes.note(progress.seat, added[0])
+
+    def annotate(self, board: GuiBoardView) -> GuiBoardView:
+        return self._notes.annotate(board)
+
+
+def _public_facts(board: GuiBoardView) -> tuple[object, ...]:
+    return (
+        board.hand_tiles,
+        board.dora_indicators,
+        *((seat.name, seat.river, seat.melds, seat.riichi) for seat in board.seats),
+    )
+
+
+def build_opening_board(
+    board: GuiBoardView, facts: Sequence[GuiProgress]
+) -> GuiBoardView | None:
+    """局の最初の正規盤面から、`facts`が起きる前の卓を作る。
+
+    最初の盤面より前に自分は行動していないため、手牌は配牌のままである。
+    `facts`を順に反映して正規盤面の公開情報へ戻ることを確かめ、戻らなければ
+    推測で補わずNoneを返す。残り山は途中の枚数が分からないので示さない。点数と
+    供託は、ほかの途中経過と同じく正規盤面の値のまま変えない。
+    """
+    revealed = sum(fact.kind == "dora" for fact in facts)
+    known = len(board.dora_indicators) - revealed
+    if known < 0:
+        return None
+    opening = replace(
+        board,
+        seats=tuple(
+            replace(seat, river=(), melds=(), riichi="") for seat in board.seats
+        ),
+        drawn_tile=None,
+        dora_indicators=board.dora_indicators[:known],
+        dora_tiles=board.dora_tiles[:known],
+        live_wall_remaining=None,
+        active_position=None,
+    )
+    shown = opening
+    try:
+        for fact in facts:
+            shown = apply_gui_progress(shown, fact)
+    except GuiProgressError:
+        return None
+    return opening if _public_facts(shown) == _public_facts(board) else None

@@ -1,6 +1,7 @@
 import threading
 import time
 import unittest
+from dataclasses import replace
 from unittest.mock import Mock
 
 from lisjong.policies import (
@@ -10,7 +11,12 @@ from lisjong.policies import (
 from lisjong_arena.lisjong_engine.policy_selector import PolicySeatSelector
 from lisjong_engine.action_descriptor import DiscardActionDescriptor
 from lisjong_engine.observation import ObservationDecisionKind
-from lisjong_engine.round_progress import DiscardProgress
+from lisjong_engine.public_state import PublicMeld, PublicMeldType, SeatMelds
+from lisjong_engine.round_progress import (
+    DiscardProgress,
+    KanConfirmedProgress,
+    MeldCalledProgress,
+)
 from lisjong_engine.seat import Seat
 
 from lisjong_play.gui_model import build_gui_board_view
@@ -384,6 +390,41 @@ class SpectatorSessionBridgeTest(unittest.TestCase):
         self.assertIsInstance(events[2], SpectatorMatchResult)
         self.assertIn("局", events[1].text)
         self.assertIn("半荘終了", events[2].text)
+
+    def test_the_tile_added_to_a_kan_comes_from_the_delivery(self) -> None:
+        bridge = SpectatorSessionBridge(immediate_control())
+        five, red = tile(rank=5), tile(rank=5, red=True)
+        pon = PublicMeld(PublicMeldType.PON, (five, five, red), Seat.EAST, five)
+        kakan = PublicMeld(
+            PublicMeldType.KAKAN, (five, five, five, red), Seat.EAST, five
+        )
+        after = replace(
+            observation(),
+            melds=tuple(
+                SeatMelds(seat, (kakan,) if seat is Seat.WEST else ()) for seat in Seat
+            ),
+        )
+
+        def shown() -> str | None:
+            bridge.present_decision(Seat.EAST, after)
+            events = [
+                event
+                for event in bridge.drain_events()
+                if isinstance(event, SpectatorDecisionPresented)
+            ]
+            return (
+                next(s for s in events[-1].board.seats if s.melds).melds[0].added_tile
+            )
+
+        bridge.deliver(
+            (
+                MeldCalledProgress(Seat.WEST, pon),
+                KanConfirmedProgress(Seat.WEST, kakan),
+            )
+        )
+        self.assertEqual("5m", shown())
+        bridge.deliver((round_fact(has_next_round=True),))
+        self.assertIsNone(shown())
 
     def test_unknown_delivery_item_fails_closed(self) -> None:
         bridge = SpectatorSessionBridge(immediate_control())

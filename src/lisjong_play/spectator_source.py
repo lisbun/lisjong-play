@@ -37,6 +37,7 @@ from lisjong_engine.seat import Seat
 
 from lisjong_play.formatting import format_seat
 from lisjong_play.gui_model import GuiBoardView, build_gui_board_view
+from lisjong_play.gui_progress import AddedTileTracker, build_gui_progress
 from lisjong_play.renderer import (
     UnsupportedDeliveryItemError,
     render_match_completion,
@@ -303,6 +304,8 @@ class SpectatorSessionBridge:
         self._lock = Lock()
         self._closed = False
         self._boundary_ordinal = 0
+        # engine worker threadだけが触る。
+        self._added_tiles = AddedTileTracker()
 
     @property
     def control(self) -> SpectatorControl:
@@ -314,7 +317,7 @@ class SpectatorSessionBridge:
 
     def present_decision(self, seat: Seat, observation: SeatObservation) -> None:
         """1 selector decision presentation boundaryを公開し、gateで待つ。"""
-        board = build_spectator_board_view(observation)
+        board = self._added_tiles.annotate(build_spectator_board_view(observation))
         with self._lock:
             self._require_open()
             self._boundary_ordinal += 1
@@ -332,9 +335,11 @@ class SpectatorSessionBridge:
             raise TypeError("delivery batch must be iterable") from None
         for item in items:
             if isinstance(item, RoundProgressFact):
+                self._added_tiles.observe(build_gui_progress(item))
                 self._publish(SpectatorProgress(render_progress_fact(item)))
                 continue
             if isinstance(item, RoundCompletionFact):
+                self._added_tiles.clear()
                 self._publish(SpectatorRoundResult(render_round_completion(item)))
                 continue
             if isinstance(item, MatchCompletionFact):

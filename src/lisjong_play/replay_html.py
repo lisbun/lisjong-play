@@ -373,6 +373,14 @@ _SCRIPT = """
   const scrub = document.getElementById("scrub");
   scrub.max = String(last);
   scrub.addEventListener("input", () => moveTo(Number(scrub.value)));
+  // pointerで使った選択欄やsliderにfocusが残ると、続けてkeyで操作できない。
+  // keyboardで移動してきた人のfocusは動かさない。
+  let usedPointer = false;
+  document.addEventListener("pointerdown", () => { usedPointer = true; }, true);
+  document.addEventListener("keydown", () => { usedPointer = false; }, true);
+  for (const field of document.querySelectorAll("select, input")) {
+    field.addEventListener("change", () => { if (usedPointer) field.blur(); });
+  }
   document.addEventListener("keydown", (event) => {
     if (event.target instanceof HTMLSelectElement) return;
     if (event.target instanceof HTMLInputElement) return;
