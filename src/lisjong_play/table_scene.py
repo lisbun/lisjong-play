@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from typing import Literal, TypeAlias
 
 from lisjong_play.gui_model import (
+    RIICHI_ESTABLISHED_LABEL,
     TABLE_POSITIONS,
     ActionKind,
     GuiActionView,
@@ -522,7 +523,7 @@ class _SceneBuilder:
                 _STICK,
                 _STICK,
                 # 宣言中(成立前)は薄く出し、成立した立直棒と区別する。
-                opacity=1.0 if seat.riichi == "立直" else 0.5,
+                opacity=1.0 if seat.riichi == RIICHI_ESTABLISHED_LABEL else 0.5,
                 group=f"riichi:{seat.position}",
             )
         )

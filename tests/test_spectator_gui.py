@@ -255,6 +255,14 @@ class SpectatorControlWiringTest(unittest.TestCase):
         self.assertFalse(bridge.control.paused)
         self.assertFalse(bridge.control.closed)
 
+    def test_choosing_a_speed_returns_the_keyboard_to_the_table(self) -> None:
+        application, _bridge = self.build()
+        application._speed_var.get.return_value = "2.0"
+
+        application._apply_speed()
+
+        application._board_renderer.canvas.focus_set.assert_called_once_with()
+
     def test_unsupported_speed_reverts_to_the_control_value(self) -> None:
         application, bridge = self.build()
         application._speed_var.get.return_value = "9.0"

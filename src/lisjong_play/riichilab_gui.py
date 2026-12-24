@@ -242,6 +242,7 @@ class _TkRiichiLabApplication:
         self._set_controls_enabled(True)
         self._status_var.set("ranked接続中")
         self._board_renderer.show_message(_WAITING_MESSAGE)
+        self._board_renderer.canvas.focus_set()
         # daemon threadにしない。GUIを閉じたあともranked完走まで生存させる。
         self._worker = threading.Thread(
             target=run_riichilab_worker,

@@ -94,7 +94,6 @@ class TablePlayback:
 
     def __init__(self) -> None:
         self.board: GuiBoardView | None = None
-        self._deferred: tuple[Announcement, ...] = ()
         self._deferred_hold = 0.0
         self._pending_seats: list[tuple[str, str]] = []
         self._interim = False

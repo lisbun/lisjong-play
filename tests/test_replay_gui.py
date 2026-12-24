@@ -224,6 +224,13 @@ class ReplayPlaybackLifecycleTest(unittest.TestCase):
         self.assertEqual(4.0, application._controller.speed)
         self.assertEqual(BASE_FRAME_INTERVAL_MS // 4, root.scheduled[-1][0])
 
+    def test_choosing_a_speed_returns_the_keyboard_to_the_table(self) -> None:
+        application, _root = _application(initial_path="/records/good")
+        canvas = application._board_renderer.canvas
+        with patch.object(canvas, "focus_set") as focus_set:
+            application._apply_speed()
+        focus_set.assert_called_once_with()
+
     def test_unsupported_speed_selection_is_reverted(self) -> None:
         application, _root = _application(initial_path="/records/good")
         application._speed_var.set("9.0")

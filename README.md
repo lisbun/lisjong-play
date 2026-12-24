@@ -279,7 +279,7 @@ The PNGs contain only the drawing on a tile, and Tk can neither rotate nor smoot
 
 On the table:
 
-- a gray tile is a tsumogiri, a sideways tile is the riichi declaration, a faint tile was called by another seat, and an outlined tile is the latest discard
+- a gray tile is a tsumogiri, a sideways tile is the riichi declaration, a faint tile was called by another seat, and an outlined tile is the latest discard. Replay and RiichiLab data do not mark the riichi declaration tile, so it stays upright there
 - in a meld, the sideways tile shows who it was called from: left end for the previous seat, middle for the opposite seat, right end for the next seat
 - a riichi stick lies in front of a riichi seat, faint until the declaration is accepted
 - a dot above a hand tile marks dora and red fives

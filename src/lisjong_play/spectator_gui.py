@@ -314,6 +314,8 @@ class _TkSpectatorApplication:
         self._shell.leave_fullscreen()
 
     def _apply_speed(self, _event: Any = None) -> None:
+        # 選択欄にfocusが残ると、観戦のkey操作が効かなくなる。
+        self._board_renderer.canvas.focus_set()
         bridge = self._bridge
         if bridge is None:
             return

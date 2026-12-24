@@ -50,7 +50,7 @@ _END_REASON_LABELS = {
 
 @dataclass(frozen=True)
 class GuiScoreLine:
-    """1席分の点数移動。`before`は精算前の点数。"""
+    """1席分の点数移動。`before`は局開始時の点数で、`delta`は立直棒も含む。"""
 
     name: str
     label: str

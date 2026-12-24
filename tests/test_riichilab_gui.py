@@ -369,6 +369,8 @@ class WindowCloseTest(unittest.TestCase):
         self.assertEqual(1, len(started))
         self.assertIs(False, started[0].daemon)
         self.assertEqual("lisjong-dev", started[0].kwargs["kwargs"]["profile_name"])
+        # profileの選択欄にfocusが残ると、観戦中のkey操作が効かない。
+        application._board_renderer.canvas.focus_set.assert_called_once_with()
 
 
 class WorkerStatusTest(unittest.TestCase):
