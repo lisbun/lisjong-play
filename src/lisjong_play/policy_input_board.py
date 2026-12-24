@@ -35,15 +35,13 @@ from lisjong.policy_contract import (
 )
 
 from lisjong_play.gui_model import (
+    TABLE_POSITIONS,
     GuiBoardView,
     GuiMeldView,
     GuiRiverTile,
     GuiSeatView,
-    TablePosition,
 )
 from lisjong_play.tile_images import TILE_ASSET_FILENAMES
-
-_POSITIONS: tuple[TablePosition, ...] = ("bottom", "right", "top", "left")
 
 SEAT_NAMES = ("P1", "P2", "P3", "P4")
 _SEAT_WIND_LABELS = ("東家", "南家", "西家", "北家")
@@ -99,10 +97,13 @@ def seat_name(seat: Any) -> str:
     return SEAT_NAMES[seat_index(seat)]
 
 
-def seat_round_label(index: int, dealer_seat: Any) -> str:
+def _seat_wind(index: int, dealer_seat: Any) -> str:
     dealer = seat_index(dealer_seat)
-    wind = _SEAT_WIND_LABELS[(index - dealer) % len(SEAT_NAMES)]
-    return f"{SEAT_NAMES[index]}（{wind}）"
+    return _SEAT_WIND_LABELS[(index - dealer) % len(SEAT_NAMES)]
+
+
+def seat_round_label(index: int, dealer_seat: Any) -> str:
+    return f"{SEAT_NAMES[index]}（{_seat_wind(index, dealer_seat)}）"
 
 
 def tile_label(tile: Any) -> str:
@@ -142,7 +143,7 @@ def tile_sort_key(tile: Any) -> tuple[int, int, bool]:
     return (order, int(tile.tile_type.rank), bool(tile.is_red))
 
 
-def _river_tile(discard: Any) -> GuiRiverTile:
+def _river_tile(discard: Any, *, latest_order: int) -> GuiRiverTile:
     """player-safe discardを河表示へ投影する。
 
     `PolicyInput`の`Discard`は立直宣言牌markerを持たないため、宣言牌を
@@ -154,6 +155,7 @@ def _river_tile(discard: Any) -> GuiRiverTile:
         is_tsumogiri=bool(discard.tsumogiri),
         is_riichi_declaration=False,
         called_by=None if called_by is None else seat_name(called_by),
+        is_latest=discard.order == latest_order,
     )
 
 
@@ -214,13 +216,17 @@ def action_label(action: Any) -> str:
     )
 
 
-def round_label(round_state: Any) -> str:
+def round_name(round_state: Any) -> str:
     wind = ROUND_WIND_LABELS.get(round_state.round_wind.value)
     if wind is None:
         raise PolicyInputProjectionError(
             f"unsupported round wind: {round_state.round_wind!r}"
         )
-    return f"{wind}{round_state.hand_number}局 {round_state.honba}本場"
+    return f"{wind}{round_state.hand_number}局"
+
+
+def round_label(round_state: Any) -> str:
+    return f"{round_name(round_state)} {round_state.honba}本場"
 
 
 def build_policy_input_board_view(
@@ -243,6 +249,10 @@ def build_policy_input_board_view(
     round_state = policy_input.round
     viewer_index = seat_index(policy_input.self_seat)
     dealer_seat = round_state.dealer_seat
+    latest_order = max(
+        (discard.order for player in players for discard in player.discards),
+        default=-1,
+    )
 
     seats = []
     for index, player in enumerate(players):
@@ -253,15 +263,18 @@ def build_policy_input_board_view(
             raise PolicyInputProjectionError(f"unsupported riichi state: {riichi!r}")
         seats.append(
             GuiSeatView(
-                position=_POSITIONS[(index - viewer_index) % len(_POSITIONS)],
+                position=TABLE_POSITIONS[(index - viewer_index) % len(TABLE_POSITIONS)],
                 label=seat_round_label(index, dealer_seat),
                 score=int(player.score),
                 riichi=riichi_label,
                 melds=tuple(_meld_view(meld) for meld in player.melds),
                 river=tuple(
-                    _river_tile(discard)
+                    _river_tile(discard, latest_order=latest_order)
                     for discard in sorted(player.discards, key=lambda item: item.order)
                 ),
+                name=SEAT_NAMES[index],
+                wind=_seat_wind(index, dealer_seat)[:1],
+                is_dealer=index == seat_index(dealer_seat),
             )
         )
 
@@ -286,6 +299,11 @@ def build_policy_input_board_view(
         seats=tuple(seats),
         hand_tiles=tuple(tile_label(tile) for tile in concealed),
         drawn_tile=None if drawn is None else tile_label(drawn),
+        round_name=round_name(round_state),
+        honba=int(round_state.honba),
+        riichi_sticks=int(round_state.riichi_sticks),
+        live_wall_remaining=int(round_state.live_wall_tiles_remaining),
+        active_position="bottom",
     )
 
 
@@ -296,6 +314,7 @@ __all__ = [
     "action_label",
     "build_policy_input_board_view",
     "round_label",
+    "round_name",
     "seat_index",
     "seat_name",
     "seat_round_label",

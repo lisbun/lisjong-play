@@ -85,11 +85,9 @@ class InformationBoundaryTest(unittest.TestCase):
 
     def test_board_view_carries_no_opponent_concealed_hand_field(self) -> None:
         view = board()
+        public = {"position", "label", "score", "riichi", "melds", "river"}
         for seat in view.seats:
-            self.assertEqual(
-                {"position", "label", "score", "riichi", "melds", "river"},
-                set(vars(seat)),
-            )
+            self.assertEqual(public | {"name", "wind", "is_dealer"}, set(vars(seat)))
 
     def test_public_facts_come_from_the_policy_input_unchanged(self) -> None:
         source = policy_input(seat=Seat.SEAT_1, wall=37, discards=3)
@@ -104,6 +102,33 @@ class InformationBoundaryTest(unittest.TestCase):
         self.assertEqual(1, len(view.seats[1].melds))
         self.assertEqual("立直", view.seats[1].riichi)
         self.assertEqual("宣言中", view.seats[2].riichi)
+
+    def test_structured_facts_repeat_the_same_policy_input(self) -> None:
+        source = policy_input(seat=Seat.SEAT_1, wall=37, discards=3)
+        view = build_policy_input_board_view(source, decision_label="x")
+
+        self.assertEqual("東1局", view.round_name)
+        self.assertEqual(
+            (0, 1, 37), (view.honba, view.riichi_sticks, view.live_wall_remaining)
+        )
+        self.assertEqual(["P1", "P2", "P3", "P4"], [seat.name for seat in view.seats])
+        self.assertEqual(1, sum(seat.is_dealer for seat in view.seats))
+        self.assertEqual("東", next(s.wind for s in view.seats if s.is_dealer))
+        self.assertEqual("bottom", view.hand_position)
+
+    def test_only_the_newest_recorded_discard_is_marked_latest(self) -> None:
+        source = policy_input(discards=3)
+        newest = max(d.order for player in source.players for d in player.discards)
+        expected = [
+            discard.order == newest
+            for player in source.players
+            for discard in sorted(player.discards, key=lambda item: item.order)
+        ]
+        view = build_policy_input_board_view(source, decision_label="x")
+        self.assertEqual(
+            expected, [cell.is_latest for seat in view.seats for cell in seat.river]
+        )
+        self.assertEqual(1, sum(expected))
 
     def test_decision_label_is_supplied_by_the_consumer(self) -> None:
         self.assertEqual("P2 打牌 東", board().decision_label)

@@ -5,9 +5,15 @@ from unittest.mock import Mock, patch
 
 from lisjong_play.gui import GuiUnavailableError
 from lisjong_play.replay_controller import BASE_FRAME_INTERVAL_MS
-from lisjong_play.replay_gui import _TkReplayApplication, main
+from lisjong_play.replay_gui import (
+    _REJECTED_MESSAGE,
+    VIEWPOINTS,
+    _TkReplayApplication,
+    main,
+)
 from lisjong_play.replay_source import ReplayLoadError, load_replay_timeline
 from tests._replay_fixtures import save_fixture_record
+from tests.test_gui import FakeRoot, gui_tk
 
 
 def _timeline():
@@ -19,124 +25,47 @@ def _timeline():
     return timeline
 
 
-class _FakeRoot:
-    """`after` / `after_cancel`のcall順だけを記録するTk root double。"""
+class _TimerRoot(FakeRoot):
+    """`after` / `after_cancel`のcall順も記録するTk root double。"""
 
     def __init__(self) -> None:
+        super().__init__()
         self.scheduled: list[tuple[int, object]] = []
         self.cancelled: list[str] = []
-        self.destroyed = False
-        self._next = 0
         self.protocol_handler = None
-
-    def title(self, _value):  # pragma: no cover - trivial Tk surface
-        return None
-
-    def geometry(self, _value):  # pragma: no cover - trivial Tk surface
-        return None
-
-    def minsize(self, *_args):  # pragma: no cover - trivial Tk surface
-        return None
 
     def protocol(self, _name, handler):
         self.protocol_handler = handler
 
     def after(self, delay, callback):
-        self._next += 1
-        job = f"job-{self._next}"
         self.scheduled.append((delay, callback))
-        self._pending = (job, callback)
-        return job
+        return f"job-{len(self.scheduled)}"
 
     def after_cancel(self, job):
         self.cancelled.append(job)
 
-    def destroy(self):
-        self.destroyed = True
-
-
-def _widget(*_args, **_kwargs):
-    widget = Mock()
-    widget.winfo_children.return_value = []
-    # 中央ブロックの実寸からseat位置を計算するため、実widgetと同じくintを返す。
-    widget.winfo_reqwidth.return_value = 200
-    widget.winfo_reqheight.return_value = 100
-    widget.master.winfo_width.return_value = 1000
-    return widget
-
-
-def _fake_ttk() -> Mock:
-    ttk = Mock()
-    for name in (
-        "Frame",
-        "Label",
-        "Button",
-        "LabelFrame",
-        "Combobox",
-        "Separator",
-        "Style",
-    ):
-        getattr(ttk, name).side_effect = _widget
-    return ttk
-
-
-class _FakePhotoImage:
-    """pixel APIを持つ`PhotoImage`のtest double。
-
-    ツモ切り牌のgrayscale変換がpixelを読み書きするため、Mockのままでは
-    Viewerの生成自体が失敗する。最小の1x1画像として振る舞わせる。
-    """
-
-    def __init__(self, **_kwargs: object) -> None:
-        self._transparent: set[tuple[int, int]] = set()
-
-    def subsample(self, _factor: int) -> "_FakePhotoImage":
-        return self
-
-    def width(self) -> int:
-        return 1
-
-    def height(self) -> int:
-        return 1
-
-    def get(self, _x: int, _y: int) -> tuple[int, int, int]:
-        return (120, 60, 30)
-
-    def put(self, _rows: object) -> None:
-        self._transparent.clear()
-
-    def transparency_get(self, x: int, y: int) -> bool:
-        return (x, y) in self._transparent
-
-    def transparency_set(self, x: int, y: int, value: bool) -> None:
-        if value:
-            self._transparent.add((x, y))
-        else:
-            self._transparent.discard((x, y))
-
-
-def _fake_tk() -> Mock:
-    tk = Mock()
-    tk.StringVar.side_effect = lambda value="": Mock(**{"get.return_value": value})
-    tk.PhotoImage.side_effect = _FakePhotoImage
-    return tk
-
 
 def _application(
     *, timeline_loader=None, initial_path=None
-) -> tuple[_TkReplayApplication, _FakeRoot]:
-    root = _FakeRoot()
-    application = _TkReplayApplication(
-        root,
-        tk=_fake_tk(),
-        ttk=_fake_ttk(),
-        messagebox=Mock(),
-        scrolledtext=Mock(),
-        filedialog=Mock(),
-        initial_path=initial_path,
-        timeline_loader=timeline_loader or (lambda _path: _timeline()),
-    )
+) -> tuple[_TkReplayApplication, _TimerRoot]:
+    root = _TimerRoot()
+    with patch("lisjong_play.replay_gui.apply_theme", return_value="TkDefaultFont"):
+        application = _TkReplayApplication(
+            root,
+            tk=gui_tk(),
+            ttk=Mock(),
+            messagebox=Mock(),
+            scrolledtext=Mock(),
+            filedialog=Mock(),
+            initial_path=initial_path,
+            timeline_loader=timeline_loader or (lambda _path: _timeline()),
+        )
+    application._board_renderer.canvas.resize(1040, 760)
     return application, root
+
+
+def _texts(application: _TkReplayApplication) -> list[str]:
+    return application._board_renderer.canvas.texts()
 
 
 class ReplayEntryPointTest(unittest.TestCase):
@@ -187,9 +116,7 @@ class ReplayOpenBoundaryTest(unittest.TestCase):
     def test_rejecting_a_record_clears_the_previous_board(self) -> None:
         """rejectされたrecordが直前のrecordの盤面を残したまま見えないこと。"""
         application, _root = _application(initial_path="/records/good")
-        seat_frames = list(application._seat_frames.values())
-        for frame in seat_frames:
-            frame.winfo_children.return_value = [Mock()]
+        self.assertIsNotNone(application._board_renderer.board)
 
         def failing_loader(_path):
             raise ReplayLoadError("corrupt record")
@@ -198,8 +125,12 @@ class ReplayOpenBoundaryTest(unittest.TestCase):
         application._open_path("/records/bad")
 
         self.assertIsNone(application._controller)
-        for frame in seat_frames:
-            frame.winfo_children.return_value[0].destroy.assert_called()
+        self.assertIsNone(application._board_renderer.board)
+        self.assertEqual([_REJECTED_MESSAGE], _texts(application))
+
+    def test_the_empty_window_asks_for_a_record(self) -> None:
+        application, _root = _application()
+        self.assertEqual(["牌譜を開いてください。"], _texts(application))
 
     def test_cancelled_file_dialog_leaves_state_untouched(self) -> None:
         application, _root = _application()
@@ -285,7 +216,7 @@ class ReplayPlaybackLifecycleTest(unittest.TestCase):
         application, root = _application(initial_path="/records/good")
         application._toggle_playback()
         first = application._playback_job
-        application._speed_var.get.return_value = "4.0"
+        application._speed_var.set("4.0")
 
         application._apply_speed()
 
@@ -295,12 +226,12 @@ class ReplayPlaybackLifecycleTest(unittest.TestCase):
 
     def test_unsupported_speed_selection_is_reverted(self) -> None:
         application, _root = _application(initial_path="/records/good")
-        application._speed_var.get.return_value = "9.0"
+        application._speed_var.set("9.0")
 
         application._apply_speed()
 
         self.assertEqual(1.0, application._controller.speed)
-        application._speed_var.set.assert_called_with("1.0")
+        self.assertEqual("1.0", application._speed_var.get())
 
     def test_close_cancels_the_timer_and_destroys_the_window(self) -> None:
         application, root = _application(initial_path="/records/good")
@@ -321,6 +252,97 @@ class ReplayPlaybackLifecycleTest(unittest.TestCase):
 
         self.assertEqual([], root.cancelled)
         self.assertTrue(root.destroyed)
+
+
+class ReplayNavigationTest(unittest.TestCase):
+    def test_the_slider_jumps_to_a_frame_and_stops_playback(self) -> None:
+        application, root = _application(initial_path="/records/good")
+        application._toggle_playback()
+
+        application._seek("1.8")
+
+        self.assertEqual(2, application._controller.index)
+        self.assertFalse(application._controller.playing)
+        self.assertEqual(["job-1"], root.cancelled)
+
+    def test_the_slider_never_leaves_the_record(self) -> None:
+        application, _root = _application(initial_path="/records/good")
+        for value, expected in (("99", 3), ("-4", 0)):
+            with self.subTest(value=value):
+                application._seek(value)
+                self.assertEqual(expected, application._controller.index)
+
+    def test_the_slider_following_the_playback_does_not_stop_it(self) -> None:
+        """表示更新でsliderが動いた通知を、手動の移動と取り違えないこと。"""
+        application, _root = _application(initial_path="/records/good")
+        application._toggle_playback()
+
+        application._seek("0.0")
+
+        self.assertTrue(application._controller.playing)
+
+    def test_the_slider_is_inert_without_a_record(self) -> None:
+        application, _root = _application()
+        application._seek("1")
+        self.assertIsNone(application._controller)
+
+    def test_keys_navigate_like_the_buttons(self) -> None:
+        application, root = _application(initial_path="/records/good")
+        seen = []
+        for key in ("<Right>", "<Right>", "<Left>", "<Next>", "<Prior>", "<Home>"):
+            root.press(key)
+            seen.append(application._controller.index)
+
+        self.assertEqual([1, 2, 1], seen[:3])
+        self.assertEqual(0, seen[-1])
+        root.press("<space>")
+        self.assertTrue(application._controller.playing)
+
+
+class ReplayViewpointTest(unittest.TestCase):
+    def test_a_fixed_seat_stays_in_front_for_every_frame(self) -> None:
+        application, root = _application(initial_path="/records/good")
+        application._view_var.set("P3")
+        application._apply_viewpoint()
+
+        for _ in range(4):
+            board = application._board_renderer.board
+            self.assertEqual(
+                "P3", next(s.name for s in board.seats if s.position == "bottom")
+            )
+            root.press("<Right>")
+
+    def test_a_fixed_seat_never_moves_the_hand_to_another_seat(self) -> None:
+        application, _root = _application(initial_path="/records/good")
+        recorded = application._controller.position().frame.board
+        owner = next(s.name for s in recorded.seats if s.position == "bottom")
+
+        for viewpoint in VIEWPOINTS[1:]:
+            with self.subTest(viewpoint=viewpoint):
+                application._view_var.set(viewpoint)
+                application._apply_viewpoint()
+                shown = application._board_renderer.board
+                self.assertEqual(recorded.hand_tiles, shown.hand_tiles)
+                self.assertEqual(
+                    owner,
+                    next(
+                        s.name for s in shown.seats if s.position == shown.hand_position
+                    ),
+                )
+
+    def test_the_v_key_cycles_through_every_viewpoint(self) -> None:
+        application, root = _application(initial_path="/records/good")
+        seen = []
+        for _ in VIEWPOINTS:
+            root.press("<Key-v>")
+            seen.append(application._view_var.get())
+
+        self.assertEqual([*VIEWPOINTS[1:], VIEWPOINTS[0]], seen)
+
+    def test_a_replayed_board_offers_nothing_to_click(self) -> None:
+        application, _root = _application(initial_path="/records/good")
+        self.assertEqual((), application._board_renderer.actions)
+        self.assertEqual((), tuple(application._board_renderer._hits))
 
 
 class ReplayDoesNotRunEngineOrPolicyTest(unittest.TestCase):

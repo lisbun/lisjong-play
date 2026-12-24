@@ -2,8 +2,12 @@ import unittest
 from dataclasses import replace
 
 from lisjong_engine.action_descriptor import (
+    AnkanActionDescriptor,
+    ChiActionDescriptor,
+    DaiminkanActionDescriptor,
     DiscardActionDescriptor,
     PassActionDescriptor,
+    PonActionDescriptor,
     RiichiActionDescriptor,
 )
 from lisjong_engine.observation import ObservationDecisionKind
@@ -20,9 +24,11 @@ from lisjong_engine.tile import TileCategory
 
 from lisjong_play.gui_model import (
     GuiMeldView,
+    GuiProjectionError,
     GuiRiverTile,
     build_gui_action_views,
     build_gui_board_view,
+    orient_board,
 )
 from tests._fixtures import observation, tile
 
@@ -66,7 +72,9 @@ class GuiBoardViewTest(unittest.TestCase):
         self.assertEqual("P1（西家）", seats["left"].label)
         self.assertEqual(25_000, seats["bottom"].score)
         self.assertEqual("立直", seats["bottom"].riichi)
-        self.assertEqual((GuiRiverTile("1m", False, False, "P4"),), seats["left"].river)
+        self.assertEqual(
+            (GuiRiverTile("1m", False, False, "P4", True),), seats["left"].river
+        )
         self.assertEqual(
             (GuiRiverTile("2m", True, False, None),), seats["bottom"].river
         )
@@ -76,6 +84,31 @@ class GuiBoardViewTest(unittest.TestCase):
         self.assertEqual(("3p",), value.dora_indicators)
         self.assertEqual(("1m", "9s"), value.hand_tiles)
         self.assertEqual("5pr", value.drawn_tile)
+
+    def test_structured_facts_repeat_the_same_observation(self) -> None:
+        """中央の部品表示用の値が、1行表示と同じobservationから来ること。"""
+        source = observation(viewer_seat=Seat.SOUTH, dealer_seat=Seat.WEST)
+        value = build_gui_board_view(source)
+
+        self.assertEqual("東1局", value.round_name)
+        self.assertEqual(
+            (source.honba, source.riichi_sticks, source.remaining_live_wall_count),
+            (value.honba, value.riichi_sticks, value.live_wall_remaining),
+        )
+        self.assertEqual(
+            ("bottom", "bottom"), (value.hand_position, value.active_position)
+        )
+        self.assertEqual(("3p",), value.dora_indicators)
+        self.assertEqual(("4p",), value.dora_tiles)
+        self.assertEqual(
+            {"P1": "西", "P2": "北", "P3": "東", "P4": "南"},
+            {seat.name: seat.wind for seat in value.seats},
+        )
+        self.assertEqual(["P3"], [seat.name for seat in value.seats if seat.is_dealer])
+
+    def test_no_discard_is_marked_latest_before_the_first_one(self) -> None:
+        value = build_gui_board_view(observation())
+        self.assertFalse(any(cell.is_latest for s in value.seats for cell in s.river))
 
     def test_projects_public_meld_without_hidden_state(self) -> None:
         base = observation()
@@ -125,7 +158,51 @@ class GuiBoardViewTest(unittest.TestCase):
         self.assertIsNone(value.drawn_tile)
 
 
+class OrientBoardTest(unittest.TestCase):
+    def test_only_the_seating_turns(self) -> None:
+        value = build_gui_board_view(observation(viewer_seat=Seat.SOUTH))
+        turned = orient_board(value, "P4")
+
+        self.assertEqual(
+            {"P4": "bottom", "P1": "right", "P2": "top", "P3": "left"},
+            {seat.name: seat.position for seat in turned.seats},
+        )
+        # 手牌は判断中の席(P2)に残り、手前の席のものとしては扱わない。
+        self.assertEqual(("top", "top"), (turned.hand_position, turned.active_position))
+        self.assertEqual(value, orient_board(turned, "P2"))
+
+    def test_an_unknown_seat_fails_closed(self) -> None:
+        with self.assertRaises(GuiProjectionError):
+            orient_board(build_gui_board_view(observation()), "P5")
+
+
 class GuiActionViewTest(unittest.TestCase):
+    def test_buttons_carry_the_melded_tiles_in_hand_order(self) -> None:
+        def view(option: object) -> tuple[str, str, tuple[str, ...], str | None]:
+            (value,) = build_gui_action_views((option,))  # type: ignore[arg-type]
+            return (value.kind, value.title, value.tiles, value.called_tile)
+
+        four, red, six = tile(rank=4), tile(rank=5, red=True), tile(rank=6)
+        for option, expected in (
+            (
+                ChiActionDescriptor(red, (four, six), Seat.NORTH),
+                ("call", "チー", ("4m", "5mr", "6m"), "5mr"),
+            ),
+            (
+                PonActionDescriptor(four, (four, four), Seat.WEST),
+                ("call", "ポン", ("4m",) * 3, "4m"),
+            ),
+            (
+                DaiminkanActionDescriptor(four, (four,) * 3, Seat.WEST),
+                ("call", "大明槓", ("4m",) * 4, "4m"),
+            ),
+            (AnkanActionDescriptor((six,) * 4), ("call", "暗槓", ("6m",) * 4, None)),
+            (RiichiActionDescriptor(), ("riichi", "立直", (), None)),
+            (PassActionDescriptor(four, Seat.WEST), ("pass", "パス", (), None)),
+        ):
+            with self.subTest(option=type(option).__name__):
+                self.assertEqual(expected, view(option))
+
     def test_preserves_option_indices_and_distinguishes_shortcuts(self) -> None:
         one = tile(rank=1)
         red = tile(TileCategory.MANZU, 5, red=True)

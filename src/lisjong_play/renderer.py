@@ -325,7 +325,20 @@ def render_progress_fact(fact: RoundProgressFact) -> str:
     )
 
 
-def _format_yakuman_units(units: int) -> str:
+def win_method_label(method: WinMethod) -> str:
+    return _WIN_METHOD_LABELS[method]
+
+
+def score_limit_label(limit: ScoreLimit) -> str:
+    try:
+        return _SCORE_LIMIT_LABELS[limit]
+    except KeyError:
+        raise UnsupportedDeliveryItemError(
+            f"unsupported score limit: {limit!r}"
+        ) from None
+
+
+def yakuman_units_label(units: int) -> str:
     if units == 1:
         return "役満"
     if units == 2:
@@ -333,7 +346,7 @@ def _format_yakuman_units(units: int) -> str:
     return f"{units}倍役満"
 
 
-def _format_yaku_value(candidate_yaku: object) -> str:
+def yaku_value_label(candidate_yaku: object) -> str:
     han = getattr(candidate_yaku, "han")
     if han is not None:
         return f"{han}翻"
@@ -347,7 +360,7 @@ def _format_yaku_value(candidate_yaku: object) -> str:
 def _render_score_candidate(candidate: RoundCompletionScoreCandidate) -> list[str]:
     lines = ["役:"]
     for yaku in candidate.yaku:
-        lines.append(f"  {yaku.japanese_name}: {_format_yaku_value(yaku)}")
+        lines.append(f"  {yaku.japanese_name}: {yaku_value_label(yaku)}")
 
     if candidate.dora_count is not None:
         dora = candidate.dora_count
@@ -367,19 +380,13 @@ def _render_score_candidate(candidate: RoundCompletionScoreCandidate) -> list[st
         )
 
     if candidate.yakuman_units is not None:
-        lines.append(_format_yakuman_units(candidate.yakuman_units))
+        lines.append(yakuman_units_label(candidate.yakuman_units))
     else:
         assert candidate.total_han is not None
         assert candidate.rounded_fu is not None
         score_summary = f"{candidate.total_han}翻 {candidate.rounded_fu}符"
         if candidate.score_limit is not ScoreLimit.NONE:
-            try:
-                limit_label = _SCORE_LIMIT_LABELS[candidate.score_limit]
-            except KeyError:
-                raise UnsupportedDeliveryItemError(
-                    f"unsupported score limit: {candidate.score_limit!r}"
-                ) from None
-            score_summary += f" / {limit_label}"
+            score_summary += f" / {score_limit_label(candidate.score_limit)}"
         lines.append(score_summary)
 
     if candidate.ron_payment is not None:

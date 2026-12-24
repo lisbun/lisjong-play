@@ -4,7 +4,6 @@ from unittest.mock import Mock, patch
 from lisjong_engine.seat import Seat
 
 from lisjong_play.gui import GuiUnavailableError
-from lisjong_play.gui_board import GuiBoardRenderer
 from lisjong_play.spectator_gui import (
     CONCEALED_HAND_SCOPE_NOTE,
     _TkSpectatorApplication,
@@ -23,6 +22,7 @@ from lisjong_play.spectator_source import (
     build_spectator_board_view,
 )
 from tests._fixtures import observation
+from tests.test_gui import FakeRoot, gui_tk
 
 
 def bare_application(bridge: SpectatorSessionBridge | None = None):
@@ -31,9 +31,6 @@ def bare_application(bridge: SpectatorSessionBridge | None = None):
     application._bridge = bridge
     application._worker = None
     application._board_renderer = Mock()
-    application._seat_frames = {}
-    application._center = Mock()
-    application._hand = Mock()
     application._messagebox = Mock()
     application._boundary_var = Mock()
     application._status_var = Mock()
@@ -86,22 +83,32 @@ class SpectatorPresentationTest(unittest.TestCase):
 
         application._board_renderer.render_board.assert_called_once()
         args, kwargs = application._board_renderer.render_board.call_args
-        self.assertIs(board, args[0])
-        self.assertEqual((), args[1])
-        self.assertEqual(
-            {"seat_frames", "center", "hand"},
-            set(kwargs),
-        )
+        # 選択肢は渡さない。判断中の席は手前へ動かさず、その席に手牌を開く。
+        self.assertEqual((board,), args)
+        self.assertEqual({"options"}, set(kwargs))
+        self.assertFalse(kwargs["options"].large_hand)
+        self.assertEqual(board.decision_label, kwargs["options"].prompt)
 
-    def test_spectator_renderer_exposes_no_human_action_control(self) -> None:
-        renderer = GuiBoardRenderer(Mock(), Mock())
-        parent = Mock()
+    def test_the_window_offers_no_human_action_control(self) -> None:
+        with patch("lisjong_play.spectator_gui.apply_theme", return_value="Font"):
+            application = _TkSpectatorApplication(
+                FakeRoot(),
+                tk=gui_tk(),
+                ttk=Mock(),
+                messagebox=Mock(),
+                scrolledtext=Mock(),
+                seed=0,
+                policy="minimal",
+            )
+        renderer = application._board_renderer
+        renderer.canvas.resize(1040, 760)
+        board = build_spectator_board_view(observation(viewer_seat=Seat.SOUTH))
+        application._handle_event(SpectatorDecisionPresented(3, "P2", board))
 
-        renderer.tile_control(parent, "1m", Mock())
-
-        # on_select_actionが無いのでbuttonは作られない。
-        self.assertEqual(0, renderer._ttk.Button.call_count)
-        self.assertEqual(1, renderer._ttk.Label.call_count)
+        self.assertIs(board, renderer.board)
+        self.assertEqual((), renderer.actions)
+        self.assertEqual((), tuple(renderer._hits))
+        self.assertIsNone(renderer._on_select_action)
 
     def test_round_and_match_results_are_presented(self) -> None:
         application = bare_application()

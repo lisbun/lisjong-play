@@ -14,14 +14,15 @@ import threading
 from collections.abc import Callable, Sequence
 from typing import Any, cast
 
-from lisjong_play.gui import GuiUnavailableError, load_tk
-from lisjong_play.gui_board import (
-    CENTER_PLACE,
-    GUI_RIVER_LEGEND,
-    TABLE_PLACE,
-    GuiBoardRenderer,
-    build_board_tile_images,
-    configure_board_styles,
+from lisjong_play.gui_board import GuiBoardRenderer
+from lisjong_play.gui_shell import (
+    GuiUnavailableError,
+    TableShell,
+    apply_theme,
+    bind_shortcuts,
+    load_tk,
+    open_root,
+    typing_in_field,
 )
 from lisjong_play.session import (
     DEFAULT_OPPONENT,
@@ -42,10 +43,10 @@ from lisjong_play.spectator_source import (
     run_spectator_worker,
     spectator_speed_labels,
 )
+from lisjong_play.table_scene import SceneOptions
 
 _IDLE_MESSAGE = "Policyとseedを選んで観戦を開始してください。"
-_HAND_FRAME_TEXT = "現在の決定席の手牌（その席自身のplayer-safe手牌のみ）"
-_INFO_VISIBLE_LINES = 8
+_WAITING_MESSAGE = "対局を始めています…"
 # 4席のconcealed handはcurrent public engine contractでは安全に取得できないため、
 # spectatorはpublic boardと現在の決定席の手牌だけを表示する。
 CONCEALED_HAND_SCOPE_NOTE = (
@@ -94,122 +95,97 @@ class _TkSpectatorApplication:
         self._tk = tk
         self._ttk = ttk
         self._messagebox = messagebox
-        self._scrolledtext = scrolledtext
         self._bridge: SpectatorSessionBridge | None = None
         self._worker: threading.Thread | None = None
-        self._tile_images = build_board_tile_images(tk)
-        # on_select_actionを渡さないため、牌はbuttonにならない。spectatorに
-        # human action controlを与えないことをrenderer側の契約で保証する。
-        self._board_renderer = GuiBoardRenderer(ttk, self._tile_images)
 
-        root.title("lisjong-play Spectator (AI x4)")
-        root.geometry("1180x900")
-        root.minsize(920, 720)
+        family = apply_theme(root, ttk)
+        self._shell = TableShell(
+            root, ttk=ttk, scrolledtext=scrolledtext, side_title="進行と結果"
+        )
+        # on_select_actionを渡さないため、牌はclickに反応しない。spectatorに
+        # human action controlを与えないことをrenderer側の契約で保証する。
+        self._board_renderer = GuiBoardRenderer(
+            tk, self._shell.table_area, font_family=family
+        )
+        self._board_renderer.canvas.pack(fill="both", expand=True)
+        self._build_setup(seed=seed, policy=policy)
+        self._build_controls()
+        bind_shortcuts(
+            root,
+            {
+                "<space>": self._toggle_pause,
+                "<Right>": self._step_if_paused,
+                "<Key-l>": self._shell.toggle_side,
+                "<F11>": self._shell.toggle_fullscreen,
+                "<Escape>": self._leave_fullscreen,
+            },
+            blocked=lambda: typing_in_field(root),
+        )
         root.protocol("WM_DELETE_WINDOW", self._close)
-        self._configure_style()
-        self._build_layout(seed=seed, policy=policy)
+        self._board_renderer.show_message(_IDLE_MESSAGE)
+        self._append_info(CONCEALED_HAND_SCOPE_NOTE)
+        self._board_renderer.preload_faces()
         root.after(self._POLL_INTERVAL_MS, self._poll_events)
 
-    def _configure_style(self) -> None:
-        style = self._ttk.Style(self._root)
-        configure_board_styles(style)
-        style.configure("Primary.TButton", padding=(12, 8))
-
-    def _build_layout(self, *, seed: int, policy: OpponentName) -> None:
-        main = self._ttk.Frame(self._root, padding=8)
-        main.pack(fill="both", expand=True)
-        main.columnconfigure(0, weight=1)
-        main.rowconfigure(1, weight=1)
-
-        setup = self._ttk.Frame(main)
-        setup.grid(row=0, column=0, sticky="ew", pady=(0, 4))
-        self._ttk.Label(setup, text="Seed").pack(side="left")
-        self._seed_var = self._tk.StringVar(value=str(seed))
-        self._seed_entry = self._ttk.Entry(setup, textvariable=self._seed_var, width=12)
-        self._seed_entry.pack(side="left", padx=(6, 16))
-        self._ttk.Label(setup, text="Policy (4席共通)").pack(side="left")
+    def _build_setup(self, *, seed: int, policy: OpponentName) -> None:
+        ttk, bar = self._ttk, self._shell.toolbar
+        ttk.Label(bar, text="AI ×4").pack(side="left", padx=(0, 6))
         self._policy_var = self._tk.StringVar(value=policy)
-        self._policy_box = self._ttk.Combobox(
-            setup,
+        self._policy_box = ttk.Combobox(
+            bar,
             textvariable=self._policy_var,
             values=OPPONENT_CHOICES,
             state="readonly",
-            width=18,
+            width=14,
         )
-        self._policy_box.pack(side="left", padx=(6, 16))
-        self._start_button = self._ttk.Button(
-            setup,
-            text="観戦開始",
-            style="Primary.TButton",
-            command=self._start_session,
+        self._policy_box.pack(side="left", padx=(0, 16))
+        ttk.Label(bar, text="seed").pack(side="left", padx=(0, 6))
+        self._seed_var = self._tk.StringVar(value=str(seed))
+        self._seed_entry = ttk.Entry(bar, textvariable=self._seed_var, width=12)
+        self._seed_entry.pack(side="left", padx=(0, 16))
+        self._start_button = ttk.Button(
+            bar, text="観戦開始", style="Primary.TButton", command=self._start_session
         )
         self._start_button.pack(side="left")
-        self._status_var = self._tk.StringVar(value=_IDLE_MESSAGE)
-        self._ttk.Label(setup, textvariable=self._status_var).pack(
-            side="right", padx=(12, 0)
+        ttk.Button(bar, text="記録", command=self._shell.toggle_side, takefocus=0).pack(
+            side="right"
+        )
+        self._status_var = self._tk.StringVar(value="")
+        ttk.Label(bar, textvariable=self._status_var, style="Muted.TLabel").pack(
+            side="right", padx=(12, 12)
         )
 
-        self._table = self._ttk.Frame(main, style="Table.TFrame", padding=4)
-        self._table.grid(row=1, column=0, sticky="nsew", pady=(0, 2))
-        self._seat_frames: dict[str, Any] = {}
-        for position, (relx, rely, anchor, x, y) in TABLE_PLACE.items():
-            frame = self._ttk.Frame(self._table, style="Seat.TFrame", padding=2)
-            frame.place(relx=relx, rely=rely, anchor=anchor, x=x, y=y)
-            self._seat_frames[position] = frame
-        self._center = self._ttk.Frame(self._table, style="Seat.TFrame", padding=4)
-        relx, rely, anchor = CENTER_PLACE
-        self._center.place(relx=relx, rely=rely, anchor=anchor)
-        self._ttk.Label(
-            self._center,
-            text="卓情報は観戦開始後に更新されます",
-            style="Center.TLabel",
-            anchor="center",
-            justify="center",
-        ).pack()
-        self._ttk.Label(
-            self._table,
-            text=GUI_RIVER_LEGEND,
-            style="BoardText.TLabel",
-            font=("TkDefaultFont", 8),
-        ).place(relx=0.0, rely=1.0, anchor="sw")
-
-        self._hand = self._ttk.LabelFrame(main, text=_HAND_FRAME_TEXT, padding=4)
-        self._hand.grid(row=2, column=0, sticky="ew", pady=(4, 2))
-        self._ttk.Label(self._hand, text=CONCEALED_HAND_SCOPE_NOTE).pack()
-
-        controls = self._ttk.Frame(main)
-        controls.grid(row=3, column=0, sticky="ew", pady=2)
-        self._pause_button = self._ttk.Button(
-            controls, text="⏸ 一時停止", command=self._toggle_pause
+    def _build_controls(self) -> None:
+        ttk, controls = self._ttk, self._shell.add_controls()
+        self._pause_button = ttk.Button(
+            controls, text="一時停止", command=self._toggle_pause, takefocus=0
         )
-        self._pause_button.pack(side="left", padx=3)
-        self._step_button = self._ttk.Button(
-            controls, text="⏭ ステップ", command=self._step
+        self._pause_button.pack(side="left", padx=(0, 6))
+        self._step_button = ttk.Button(
+            controls, text="1手進める", command=self._step, takefocus=0
         )
-        self._step_button.pack(side="left", padx=3)
-        self._ttk.Label(controls, text="速度").pack(side="left", padx=(16, 4))
+        self._step_button.pack(side="left")
+        ttk.Label(controls, text="速度").pack(side="left", padx=(16, 6))
         self._speed_var = self._tk.StringVar(value="1.0")
-        self._speed_box = self._ttk.Combobox(
+        self._speed_box = ttk.Combobox(
             controls,
             textvariable=self._speed_var,
             values=list(spectator_speed_labels()),
             state="readonly",
             width=6,
+            takefocus=0,
         )
         self._speed_box.pack(side="left")
         self._speed_box.bind("<<ComboboxSelected>>", self._apply_speed)
         self._boundary_var = self._tk.StringVar(value="")
-        self._ttk.Label(controls, textvariable=self._boundary_var).pack(
+        ttk.Label(controls, textvariable=self._boundary_var).pack(
             side="left", padx=(16, 0)
         )
-
-        info = self._ttk.LabelFrame(main, text="進行 / 局結果 / 半荘結果", padding=4)
-        info.grid(row=4, column=0, sticky="ew", pady=(2, 0))
-        info.columnconfigure(0, weight=1)
-        self._info = self._scrolledtext.ScrolledText(
-            info, height=_INFO_VISIBLE_LINES, wrap="word", state="disabled"
-        )
-        self._info.grid(row=0, column=0, sticky="ew")
+        ttk.Label(
+            controls,
+            text="Space 停止 / 再開   → 1手   L 記録   F11 全画面",
+            style="Muted.TLabel",
+        ).pack(side="right")
         self._set_controls_enabled(False)
 
     def _start_session(self) -> None:
@@ -230,7 +206,9 @@ class _TkSpectatorApplication:
         self._clear_info()
         self._append_info(f"観戦開始: {policy} x4 / seed={seed}")
         self._append_info(CONCEALED_HAND_SCOPE_NOTE)
-        self._status_var.set("engine実行中")
+        self._status_var.set("対局中")
+        self._board_renderer.show_message(_WAITING_MESSAGE)
+        self._board_renderer.canvas.focus_set()
         self._bridge = SpectatorSessionBridge()
         self._speed_var.set(f"{self._bridge.control.speed}")
         self._set_controls_enabled(True)
@@ -273,10 +251,10 @@ class _TkSpectatorApplication:
         if isinstance(event, SpectatorDecisionPresented):
             self._board_renderer.render_board(
                 event.board,
-                (),
-                seat_frames=self._seat_frames,
-                center=self._center,
-                hand=self._hand,
+                options=SceneOptions(
+                    large_hand=False,
+                    prompt=event.board.decision_label,
+                ),
             )
             self._boundary_var.set(
                 f"boundary {event.boundary_ordinal} / 決定席 {event.seat_label}"
@@ -327,6 +305,14 @@ class _TkSpectatorApplication:
             self._messagebox.showerror("操作エラー", str(error))
         self._refresh_controls()
 
+    def _step_if_paused(self) -> None:
+        bridge = self._bridge
+        if bridge is not None and bridge.control.paused:
+            self._step()
+
+    def _leave_fullscreen(self) -> None:
+        self._shell.leave_fullscreen()
+
     def _apply_speed(self, _event: Any = None) -> None:
         bridge = self._bridge
         if bridge is None:
@@ -341,21 +327,14 @@ class _TkSpectatorApplication:
         if bridge is None:
             return
         paused = bridge.control.paused
-        self._pause_button.configure(text="▶ 再開" if paused else "⏸ 一時停止")
+        self._pause_button.configure(text="再開" if paused else "一時停止")
         self._step_button.configure(state="normal" if paused else "disabled")
 
     def _append_info(self, text: str, *, separator: bool = False) -> None:
-        self._info.configure(state="normal")
-        if separator and self._info.index("end-1c") != "1.0":
-            self._info.insert("end", "\n")
-        self._info.insert("end", text.rstrip() + "\n")
-        self._info.see("end")
-        self._info.configure(state="disabled")
+        self._shell.log.append(text, separator=separator)
 
     def _clear_info(self) -> None:
-        self._info.configure(state="normal")
-        self._info.delete("1.0", "end")
-        self._info.configure(state="disabled")
+        self._shell.log.clear()
 
     def _end_session(self) -> None:
         if self._bridge is not None:
@@ -387,12 +366,7 @@ class _TkSpectatorApplication:
 def launch_spectator_gui(*, seed: int, policy: OpponentName) -> None:
     """Tk rootを生成し、Spectator GUIを起動する。"""
     tk, ttk, messagebox, scrolledtext, _ = load_tk()
-    try:
-        root = tk.Tk()
-    except tk.TclError as error:
-        raise GuiUnavailableError(
-            "GUI displayを初期化できません。desktop sessionで実行してください。"
-        ) from error
+    root = open_root(tk, title="lisjong-play 観戦 (AI ×4)")
     _TkSpectatorApplication(
         root,
         tk=tk,

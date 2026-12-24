@@ -58,7 +58,7 @@ from lisjong_arena.riichilab.live_presentation import (
     ContinuousRankedPresentationFeed,
 )
 
-from lisjong_play.gui_board import GUI_RIVER_LEGEND, RIVER_ROW_SIZE
+from lisjong_play.gui_board import GUI_RIVER_LEGEND
 from lisjong_play.html_board import (
     BOARD_CSS,
     BOARD_MARKUP,
@@ -79,6 +79,7 @@ from lisjong_play.riichilab_source import (
     run_riichilab_continuous_worker,
     run_riichilab_worker,
 )
+from lisjong_play.table_scene import RIVER_ROW_SIZE
 from lisjong_play.tile_images import (
     TILE_ASSET_FILENAMES,
     TileImageAssetError,

@@ -12,7 +12,6 @@ from unittest.mock import Mock, patch
 from lisjong_arena.riichilab.live_presentation import BoundedRankedPresentationBuffer
 
 from lisjong_play.gui import GuiUnavailableError
-from lisjong_play.gui_board import GuiBoardRenderer
 from lisjong_play.riichilab_gui import (
     CLOSE_SCOPE_NOTE,
     LIVE_SCOPE_NOTE,
@@ -25,6 +24,7 @@ from lisjong_play.riichilab_source import (
     RiichiLabWorkerStatus,
 )
 from tests._riichilab_fixtures import FINAL_SCORES, completion, decision, failure
+from tests.test_gui import FakeRoot, gui_tk
 
 
 def bare_application(controller=None, status=None, buffer=None):
@@ -35,9 +35,6 @@ def bare_application(controller=None, status=None, buffer=None):
     application._status = status
     application._worker = None
     application._board_renderer = Mock()
-    application._seat_frames = {}
-    application._center = Mock()
-    application._hand = Mock()
     application._messagebox = Mock()
     application._root = Mock()
     application._frame_var = Mock()
@@ -105,19 +102,32 @@ class PresentationTest(unittest.TestCase):
 
         application._board_renderer.render_board.assert_called_once()
         args, kwargs = application._board_renderer.render_board.call_args
-        self.assertIs(controller.state().frame.board, args[0])
-        self.assertEqual((), args[1])
-        self.assertEqual({"seat_frames", "center", "hand"}, set(kwargs))
+        self.assertEqual((controller.state().frame.board,), args)
+        self.assertEqual({"options"}, set(kwargs))
 
-    def test_viewer_renderer_exposes_no_action_control(self) -> None:
-        renderer = GuiBoardRenderer(Mock(), Mock())
-        parent = Mock()
+    def test_the_window_offers_no_action_control(self) -> None:
+        """human takeoverなし。clickできる場所もcallbackも持たない。"""
+        with patch("lisjong_play.riichilab_gui.apply_theme", return_value="Font"):
+            application = _TkRiichiLabApplication(
+                FakeRoot(),
+                tk=gui_tk(),
+                ttk=Mock(),
+                messagebox=Mock(),
+                scrolledtext=Mock(),
+                profile_name="lisjong-dev",
+                record_dir=None,
+            )
+        renderer = application._board_renderer
+        renderer.canvas.resize(1040, 760)
+        buffer, controller, _ = live_application()
+        buffer.publish_decision(decision())
+        controller.ingest()
+        application._refresh(controller.state())
 
-        renderer.tile_control(parent, "1m", Mock())
-
-        # on_select_actionが無いのでbuttonは作られない(human takeoverなし)。
-        self.assertEqual(0, renderer._ttk.Button.call_count)
-        self.assertEqual(1, renderer._ttk.Label.call_count)
+        self.assertIsNotNone(renderer.board)
+        self.assertEqual((), renderer.actions)
+        self.assertEqual((), tuple(renderer._hits))
+        self.assertIsNone(renderer._on_select_action)
 
     def test_status_line_shows_live_facts_only(self) -> None:
         buffer, controller, application = live_application()
@@ -323,13 +333,13 @@ class WindowCloseTest(unittest.TestCase):
             patch(
                 "lisjong_play.riichilab_gui.load_tk",
                 return_value=(Mock(), Mock(), Mock(), Mock(), Mock()),
-            ) as load,
+            ),
+            patch("lisjong_play.riichilab_gui.open_root", return_value=root),
             patch(
                 "lisjong_play.riichilab_gui._TkRiichiLabApplication",
                 return_value=application,
             ),
         ):
-            load.return_value[0].Tk.return_value = root
             from lisjong_play.riichilab_gui import launch_riichilab_gui
 
             launch_riichilab_gui(profile_name="lisjong-dev", record_dir=None)

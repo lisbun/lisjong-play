@@ -1,562 +1,521 @@
-"""live Human PlayとpersistedReplayが共有するTk board / tile renderer。
+"""4つのTk画面が共有する、1枚のCanvasへ卓を描くrenderer。
 
-`GuiBoardView`だけを入力とし、source(live engine / persisted record)を知らない。
-牌画像は`lisjong_play.tile_images`のcanonical tile label解決をそのまま使う。
+`GuiBoardView`とsceneだけを入力とし、source(live engine / persisted record /
+RiichiLab)を知らない。配置は`table_scene`、牌画像の合成は`tile_art`が持ち、
+ここはTkへの描画・hover・clickの受け渡しだけを行う。
 """
 
+from collections import OrderedDict
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
-from lisjong_play.gui_model import (
-    GuiActionView,
-    GuiBoardView,
-    GuiMeldView,
-    GuiRiverTile,
-    GuiSeatView,
+from lisjong_play.gui_model import GuiActionView, GuiBoardView
+from lisjong_play.table_scene import (
+    TEXT_LIGHT,
+    TEXT_MUTED,
+    Scene,
+    SceneHit,
+    SceneItem,
+    SceneOptions,
+    ScenePanel,
+    SceneRing,
+    SceneStanding,
+    SceneText,
+    SceneTile,
+    build_table_scene,
+    choice_order,
+    item_bounds,
 )
-from lisjong_play.tile_images import TileImageRegistry
+from lisjong_play.tile_art import (
+    Raster,
+    TileVariant,
+    compose_fade,
+    compose_felt,
+    compose_panel,
+    compose_standing_tile,
+    compose_tile,
+    encode_png,
+    halve,
+    hex_color,
+    raster_from_ppm,
+)
+from lisjong_play.tile_images import TILE_ASSET_FILENAMES, TileImageRegistry
 
-RIVER_ROW_SIZE = 6
-# 牌画像のsize。600x800のvendored原寸に対し、手牌 約33x44 /
-# 河・副露・ドラ表示牌 約22x29。選択対象の手牌だけを大きく保ち、
-# 卓上の牌は同じsizeで揃える。
-# default 1180x860でも minimum 920x700でも、最長の河と副露を同時に
-# 表示して卓からはみ出さない範囲に収める。
-HAND_TILE_IMAGE_SUBSAMPLE = 18
-RIVER_TILE_IMAGE_SUBSAMPLE = 27
-BOARD_TILE_IMAGE_SUBSAMPLE = RIVER_TILE_IMAGE_SUBSAMPLE
-
-
-# 中央の卓情報とseatの間に必ず残す余白(px)。実際の隙間は中央ブロックの
-# 実寸から毎回計算するため、fontやDPIが変わっても牌とtextが重ならない。
-# 左右は中央情報のtextが行ごとに幅が違い、見た目の余白が詰まって見えるため、
-# 上下より広くとる。
-CENTER_CLEARANCE_X = 24
-CENTER_CLEARANCE_Y = 4
-
-# 初期配置用の隙間(px)。中央ブロックを描く前の暫定値で、描画のたびに
-# `place_seats_around_center()`が実寸に合わせて更新する。
-# 牌どうしの隙間(px)。同じ組の副露牌は隙間なしで並べ、河牌どうしと
-# 河・副露の間だけを離す。
-# ツモ切り牌は、牌の白地だけをグレーへ置き換えて示す。絵柄の色はそのまま
-# 残すので、どの牌かは読めたまま、ツモ切りだけが一目で分かる。
-TSUMOGIRI_FACE_THRESHOLD = 200
-TSUMOGIRI_FACE_COLOR = "#c2c2c2"
-
-RIVER_TILE_GAP = 1
-RIVER_ROW_GAP = 1
-MELD_RIVER_GAP = 5
-
-CENTER_GAP_X = 135
-CENTER_GAP_Y = 47
-
-# Live / Replay双方で、卓を3x3の巨大セルへ分割せず、緑背景上に
-# content-sized seatを浮かせるためのanchor。(relx, rely, anchor, x, y)で、
-# 中央側の辺をanchorするため、河が伸びても外側へ伸びる。
-TABLE_PLACE = {
-    "top": (0.50, 0.50, "s", 0, -CENTER_GAP_Y),
-    "left": (0.50, 0.50, "e", -CENTER_GAP_X, 0),
-    "right": (0.50, 0.50, "w", CENTER_GAP_X, 0),
-    "bottom": (0.50, 0.50, "n", 0, CENTER_GAP_Y),
-}
-CENTER_PLACE = (0.50, 0.50, "center")
-
-# 各seatの構成要素を、卓の外周側から中央側へ並べる向き。
-# text情報(名前 / 点数)と副露は外周側、河は中央側へ寄せる。
-SEAT_PART_SIDE = {
-    "top": "top",
-    "bottom": "bottom",
-    "left": "left",
-    "right": "right",
-}
+FELT_COLOR = "#1d5a49"
+_FELT_TILE_SIZE = 160
+_SHADE = hex_color("#04140f")
+_IMAGE_CAPACITY = 1200
+_RESIZE_DELAY_MS = 70
+_PRELOAD_DELAY_MS = 12
+GUI_RIVER_LEGEND = (
+    "灰色の牌 = ツモ切り / 横向き = 立直宣言牌 / 薄い牌 = 鳴かれた牌 / 枠 = 直前の打牌"
+)
 
 
-def seat_center_offset(position: str, width: int, height: int) -> tuple[int, int]:
-    """中央ブロックの実寸から、seatを置くx / y offsetを求める。
+def load_face(tk: Any, master: Any, path: str) -> Raster:
+    """vendored牌画像を、白地へ合成した150x200の絵柄として読む。
 
-    中央側の辺をanchorしているので、中央ブロックの半分 + 余白だけ外へずらせば
-    牌とtextが重ならない。
+    PNGの復号はTkへ任せ、縮小は2x2平均で行う。
     """
-    gap_x = width // 2 + CENTER_CLEARANCE_X
-    gap_y = height // 2 + CENTER_CLEARANCE_Y
-    offsets = {
-        "top": (0, -gap_y),
-        "bottom": (0, gap_y),
-        "left": (-gap_x, 0),
-        "right": (gap_x, 0),
-    }
-    try:
-        return offsets[position]
-    except KeyError:
-        raise ValueError(f"unknown seat position: {position!r}") from None
+    photo = tk.PhotoImage(master=master, file=path)
+    return halve(halve(raster_from_ppm(photo.data(format="ppm", background="#ffffff"))))
 
 
-def horizontal_center_width(seat_frames: dict[str, Any], center: Any) -> int:
-    """左右のseatを押し出しすぎない範囲へ丸めた、中央ブロックの横幅。
+class SpriteStore:
+    """表示size・向き・状態ごとの画像を合成し、使った順に保持する。
 
-    中央情報が横に長い局面でそのまま外へ押すと、左右のseatが卓の外へ
-    出て牌が切れてしまう。卓に収まる範囲を上限とし、収まらない場合は
-    中央情報側と多少重なることよりも、牌が見えることを優先する。
+    Tkの`PhotoImage`はPython側の参照が消えると表示も消える。表示中の画像は
+    rendererも参照を持つため、ここで古いものを捨てても卓から消えない。
     """
-    # 直前に描いたseatの実寸が必要なので、geometryの再計算を先に済ませる。
-    table = center.master
-    table.update_idletasks()
-    width = max(int(center.winfo_reqwidth()), 0)
-    table_width = int(table.winfo_width())
-    if table_width <= 0:
-        return width
-    widest_seat = max(int(frame.winfo_reqwidth()) for frame in seat_frames.values())
-    limit = max(0, (table_width // 2 - widest_seat - CENTER_CLEARANCE_X) * 2)
-    return min(width, limit)
+
+    def __init__(
+        self, tk: Any, master: Any, *, capacity: int = _IMAGE_CAPACITY
+    ) -> None:
+        self._tk = tk
+        self._master = master
+        self._capacity = capacity
+        self._faces = TileImageRegistry(lambda path: load_face(tk, master, path))
+        self._images: OrderedDict[tuple, Any] = OrderedDict()
+
+    def __len__(self) -> int:
+        return len(self._images)
+
+    def _image(self, key: tuple, compose: Callable[[], Raster]) -> Any:
+        image = self._images.get(key)
+        if image is None:
+            image = self._tk.PhotoImage(
+                master=self._master, data=encode_png(compose()), format="png"
+            )
+            self._images[key] = image
+            while len(self._images) > self._capacity:
+                self._images.popitem(last=False)
+        else:
+            self._images.move_to_end(key)
+        return image
+
+    def preload(self, label: str) -> None:
+        self._faces.get(label)
+
+    def tile(
+        self, label: str | None, width: int, quarter_turns: int, variant: TileVariant
+    ) -> Any:
+        """未知のlabelは別の牌へ落とさず、`TileImageAssetError`のまま失敗する。"""
+        face = None if label is None else self._faces.get(label)
+        return self._image(
+            ("tile", label, width, quarter_turns, variant),
+            lambda: compose_tile(
+                face, width, quarter_turns=quarter_turns, variant=variant
+            ),
+        )
+
+    def standing(self, width: int, quarter_turns: int) -> Any:
+        return self._image(
+            ("standing", width, quarter_turns),
+            lambda: compose_standing_tile(width, quarter_turns=quarter_turns),
+        )
+
+    def panel(self, item: ScenePanel) -> Any:
+        key = (item.width, item.height, item.radius, item.top, item.bottom)
+        return self._image(
+            ("panel", *key, item.border, item.opacity),
+            lambda: compose_panel(
+                item.width,
+                item.height,
+                radius=item.radius,
+                top=item.top,
+                bottom=item.bottom,
+                border=item.border,
+                opacity=item.opacity,
+            ),
+        )
+
+    def felt(self) -> Any:
+        return self._image(
+            ("felt",), lambda: compose_felt(_FELT_TILE_SIZE, hex_color(FELT_COLOR))
+        )
+
+    def fade(self, width: int, height: int, alphas: tuple[int, int], *, vertical: bool):
+        return self._image(
+            ("fade", width, height, alphas, vertical),
+            lambda: compose_fade(width, height, _SHADE, alphas, vertical=vertical),
+        )
 
 
-def place_seats_around_center(
-    seat_frames: dict[str, Any], center: Any
-) -> dict[str, tuple[int, int]]:
-    """中央ブロックの実寸に合わせて、各seatのplace offsetを更新する。
+def emphasize_same_kind(scene: Scene, label: str) -> Scene:
+    """卓上に見えている同じ種類の牌を強調する。赤牌は通常牌と同じ種類に扱う。"""
+    kind = label.removesuffix("r")
 
-    局が進んで中央情報の行数やfontが変わっても、河・副露が中央情報へ
-    かぶらないようにする。
-    """
-    width = horizontal_center_width(seat_frames, center)
-    height = max(int(center.winfo_reqheight()), 0)
-    offsets: dict[str, tuple[int, int]] = {}
-    for position, frame in seat_frames.items():
-        x, y = seat_center_offset(position, width, height)
-        frame.place_configure(x=x, y=y)
-        offsets[position] = (x, y)
-    return offsets
+    def emphasize(item: SceneItem) -> SceneItem:
+        if (
+            isinstance(item, SceneTile)
+            and item.label is not None
+            and item.group.startswith(("river:", "meld:", "dora"))
+            and item.label.removesuffix("r") == kind
+        ):
+            return replace(item, variant="highlight")
+        return item
 
-
-def seat_status_side(position: str) -> str:
-    """名前 / 点数textをpackする辺。
-
-    左右の席で外周側へ置くとtextが卓の横幅を食い、河や中央情報と重なるため、
-    左右だけは河の上へ積む。
-    """
-    side = seat_part_side(position)
-    return "top" if side in ("left", "right") else side
-
-
-def seat_part_side(position: str) -> str:
-    """seatの構成要素をpackする辺。外周側から中央側へ積み上がる。
-
-    未知のpositionはlayoutを黙って崩さないよう、fail closeする。
-    """
-    try:
-        return SEAT_PART_SIDE[position]
-    except KeyError:
-        raise ValueError(f"unknown seat position: {position!r}") from None
-
-
-def seat_melds_come_first(position: str) -> bool:
-    """副露を河より先にpackするか。
-
-    晒した牌は常に河の外周側へ出す。左の席だけ外周が左手側なので、
-    副露を先にpackして河を中央側へ寄せる。
-    """
-    seat_part_side(position)
-    return position == "left"
-
-
-# 卓面の配色。Live / Replay双方で同じ見た目にするため、共有rendererが使う
-# ttk styleもこのmoduleで定義する。
-BOARD_FELT_COLOR = "#176b4d"
-BOARD_TEXT_COLOR = "#f4f1e6"
-SEAT_INFO_COLOR = "#0d4634"
-# 牌画像は角が透過しているため、labelの背景がそのまま透けて見える。
-# 卓上の牌は白地に置き、フェルトの緑が牌の中に出ないようにする。
-BOARD_TILE_BACKGROUND = "#ffffff"
-
-
-def configure_board_styles(style: Any) -> None:
-    """共有rendererが参照するttk styleをまとめて定義する。
-
-    卓上のlabelは緑のfeltへ直接置くため、背景色を明示しないと既定のgray箱が
-    牌やtextの周りへ出てしまう。Live GUIとReplay Viewerで同じ見た目にする。
-    """
-    style.configure("Table.TFrame", background=BOARD_FELT_COLOR)
-    style.configure("Seat.TFrame", background=BOARD_FELT_COLOR)
-    style.configure(
-        "BoardTile.TLabel",
-        background=BOARD_TILE_BACKGROUND,
-        padding=0,
-        relief="flat",
-    )
-    style.configure(
-        "TsumogiriTile.TLabel",
-        background=TSUMOGIRI_FACE_COLOR,
-        padding=0,
-        relief="flat",
-    )
-    style.configure(
-        "BoardText.TLabel",
-        background=BOARD_FELT_COLOR,
-        foreground=BOARD_TEXT_COLOR,
-    )
-    style.configure(
-        "SeatInfo.TLabel",
-        background=SEAT_INFO_COLOR,
-        foreground=BOARD_TEXT_COLOR,
-        font=("TkDefaultFont", 8, "bold"),
-        padding=(4, 0),
-    )
-    style.configure(
-        "Center.TLabel",
-        background=BOARD_FELT_COLOR,
-        foreground=BOARD_TEXT_COLOR,
-        font=("TkDefaultFont", 11, "bold"),
-    )
-    style.configure("TileImage.TLabel", padding=1, relief="flat")
-    style.configure("TileImage.TButton", padding=1)
-
-
-def load_tile_image(tk: Any, path: str) -> Any:
-    """vendored牌画像を手牌向けsizeへ縮小する。"""
-    return tk.PhotoImage(file=path).subsample(HAND_TILE_IMAGE_SUBSAMPLE)
-
-
-def load_board_tile_image(tk: Any, path: str) -> Any:
-    """vendored牌画像を卓上(副露 / ドラ表示牌)向けの小さいsizeへ縮小する。"""
-    return tk.PhotoImage(file=path).subsample(BOARD_TILE_IMAGE_SUBSAMPLE)
-
-
-def load_river_tile_image(tk: Any, path: str) -> Any:
-    """vendored牌画像を河専用の小さい表示sizeへ縮小する。"""
-    return tk.PhotoImage(file=path).subsample(RIVER_TILE_IMAGE_SUBSAMPLE)
-
-
-def _pixel_rgb(image: Any, x: int, y: int) -> tuple[int, int, int]:
-    """`PhotoImage.get()`のtuple / 文字列どちらの戻り値もRGBへ正規化する。"""
-    pixel = image.get(x, y)
-    if isinstance(pixel, str):
-        pixel = pixel.split()
-    red, green, blue = (int(channel) for channel in tuple(pixel)[:3])
-    return red, green, blue
-
-
-def grayed_face_pixel_rows(
-    image: Any,
-    threshold: int = TSUMOGIRI_FACE_THRESHOLD,
-    face_color: str = TSUMOGIRI_FACE_COLOR,
-) -> list[list[str]]:
-    """牌の白地pixelだけを`face_color`へ置き換えた`#rrggbb`の2次元list。
-
-    白に近いpixel(全channelがthreshold以上)だけを塗り替え、数字や絵柄の
-    色pixelはそのまま残す。Tkの`PhotoImage`はfilterを持たないため、
-    pixelを読み直して作る。
-    """
-    rows: list[list[str]] = []
-    for y in range(image.height()):
-        row: list[str] = []
-        for x in range(image.width()):
-            red, green, blue = _pixel_rgb(image, x, y)
-            if min(red, green, blue) >= threshold:
-                row.append(face_color)
-            else:
-                row.append(f"#{red:02x}{green:02x}{blue:02x}")
-        rows.append(row)
-    return rows
-
-
-def gray_tile_face(image: Any) -> Any:
-    """牌画像の白地をその場でグレーへ置き換え、透過pixelを復元して返す。"""
-    transparent = [
-        (x, y)
-        for y in range(image.height())
-        for x in range(image.width())
-        if image.transparency_get(x, y)
-    ]
-    image.put(grayed_face_pixel_rows(image))
-    for x, y in transparent:
-        image.transparency_set(x, y, True)
-    return image
-
-
-def load_tsumogiri_river_tile_image(tk: Any, path: str) -> Any:
-    """ツモ切り表示用に、河sizeの牌画像の白地をグレーにして生成する。"""
-    return gray_tile_face(load_river_tile_image(tk, path))
+    return replace(scene, items=tuple(emphasize(item) for item in scene.items))
 
 
 @dataclass(frozen=True)
-class BoardTileImages:
-    """用途別の牌画像registry束。
-
-    `TileImageRegistry`はfactory単位のcacheなので、表示sizeごとに別registryを
-    持てば、同じtile labelでもsizeごとに1つのcache済みimage objectへ解決される。
-    この束をapplication lifetime中保持することが、Tkの`PhotoImage` reference
-    を保つ責務も兼ねる。
-    """
-
-    hand: TileImageRegistry
-    board: TileImageRegistry
-    river: TileImageRegistry
-    river_tsumogiri: TileImageRegistry
-
-
-def build_board_tile_images(tk: Any) -> BoardTileImages:
-    """手牌 / 卓上(副露・ドラ表示牌) / 河 / ツモ切り河の4registryを生成する。"""
-    return BoardTileImages(
-        hand=TileImageRegistry(lambda path: load_tile_image(tk, path)),
-        board=TileImageRegistry(lambda path: load_board_tile_image(tk, path)),
-        river=TileImageRegistry(lambda path: load_river_tile_image(tk, path)),
-        river_tsumogiri=TileImageRegistry(
-            lambda path: load_tsumogiri_river_tile_image(tk, path)
-        ),
-    )
-
-
-# GUI専用の河凡例。CLI rendererのtext river(`*`)とは表記が異なるため、
-# `renderer.RIVER_LEGEND`を共有しない。
-GUI_RIVER_LEGEND = (
-    "河の表記: 灰色の牌 = ツモ切り / [立] = 立直宣言牌 / →Pn = 鳴かれた牌"
-)
-
-
-def meld_caption(meld: GuiMeldView) -> str:
-    """副露へ添える最小限のtext marker。
-
-    鳴いた相手だけを`→Pn`で示す。鳴いた牌自体は晒された牌の中に見えているため
-    textでは繰り返さない。卓の横幅を副露のtextで食わないようにする。
-    """
-    if meld.from_seat is None:
-        return meld.type_label
-    return f"{meld.type_label}→{meld.from_seat}"
-
-
-def river_caption(cell: GuiRiverTile) -> str:
-    """河牌画像の下へ添える、立直宣言 / 鳴かれた牌のtext marker。
-
-    ツモ切りは牌の白地をグレーにして示すため、ここには出さない。
-    """
-    caption = "[立]" if cell.is_riichi_declaration else ""
-    if cell.called_by is not None:
-        caption += f"→{cell.called_by}"
-    return caption
-
-
-def hand_discard_actions(
-    actions: Sequence[GuiActionView],
-) -> dict[str, GuiActionView]:
-    """表示中の concealed-hand tile label → 対応する打牌 GuiActionView。"""
-    return {
-        action.tile_label: action
-        for action in actions
-        if action.style == "discard" and action.tile_label is not None
-    }
-
-
-def drawn_tile_tsumogiri_action(
-    actions: Sequence[GuiActionView], drawn_tile: str | None
-) -> GuiActionView | None:
-    """表示中の drawn tileへ一致するツモ切り GuiActionViewだけを返す。"""
-    if drawn_tile is None:
-        return None
-    for action in actions:
-        if action.style == "tsumogiri" and action.tile_label == drawn_tile:
-            return action
-    return None
-
-
-def clear_frame(frame: Any) -> None:
-    for child in frame.winfo_children():
-        child.destroy()
+class _Shown:
+    board: GuiBoardView
+    actions: tuple[GuiActionView, ...]
+    options: SceneOptions
 
 
 class GuiBoardRenderer:
-    """`GuiBoardView`をTk widgetへ描画する共有renderer。"""
+    """卓・手牌・操作button・結果画面を1枚のCanvasへ描く共有renderer。
+
+    `on_select_action`を渡さないviewerでは、牌もbuttonもclickに反応しない。
+    """
 
     def __init__(
         self,
-        ttk: Any,
-        tile_images: BoardTileImages,
+        tk: Any,
+        parent: Any,
         *,
         on_select_action: Callable[[int], None] | None = None,
+        on_command: Callable[[str], None] | None = None,
+        on_background_click: Callable[[], None] | None = None,
+        font_family: str = "TkDefaultFont",
     ) -> None:
-        if on_select_action is not None and not callable(on_select_action):
-            raise TypeError("on_select_action must be callable or None")
-        self._ttk = ttk
-        self._tile_images = tile_images
+        for name, callback in (
+            ("on_select_action", on_select_action),
+            ("on_command", on_command),
+            ("on_background_click", on_background_click),
+        ):
+            if callback is not None and not callable(callback):
+                raise TypeError(f"{name} must be callable or None")
+        self._tk = tk
         self._on_select_action = on_select_action
+        self._on_command = on_command
+        self._on_background_click = on_background_click
+        self._font_family = font_family
+        self.canvas = tk.Canvas(
+            parent,
+            background=FELT_COLOR,
+            highlightthickness=0,
+            borderwidth=0,
+            width=640,
+            height=480,
+        )
+        self.sprites = SpriteStore(tk, self.canvas)
+        #: Trueなら、手牌は1回目のclickで選択、2回目のclickで打牌する。
+        self.confirm_discards = False
+        self._shown: _Shown | None = None
+        self._message = ""
+        self._overlay: Callable[[int, int], Scene] | None = None
+        self._hits: tuple[SceneHit, ...] = ()
+        self._images: list[Any] = []
+        self._background: Any = None
+        self._background_size = (0, 0)
+        self._resize_job: Any = None
+        self._armed_option: int | None = None
+        self._size = (0, 0)
+        self._center_box = (0, 0, 0, 0)
+        self._pointer_in_center = False
+        self.canvas.bind("<Configure>", self._on_configure)
+        self.canvas.bind("<Motion>", self._on_motion)
+        self.canvas.bind("<Leave>", self._on_leave)
+        self.canvas.bind("<Button-1>", self._on_click)
+
+    # -- 表示内容 -----------------------------------------------------------
+
+    @property
+    def board(self) -> GuiBoardView | None:
+        return None if self._shown is None else self._shown.board
+
+    @property
+    def selected_option(self) -> int | None:
+        return None if self._shown is None else self._shown.options.selected_option
 
     def render_board(
         self,
         board: GuiBoardView,
-        actions: Sequence[GuiActionView],
+        actions: Sequence[GuiActionView] = (),
         *,
-        seat_frames: dict[str, Any],
-        center: Any,
-        hand: Any,
+        options: SceneOptions | None = None,
     ) -> None:
-        by_position = {seat.position: seat for seat in board.seats}
-        for position, frame in seat_frames.items():
-            self.render_seat(frame, by_position[position])
+        self._shown = _Shown(board, tuple(actions), options or SceneOptions())
+        self._armed_option = None
+        self.redraw()
 
-        clear_frame(center)
-        self._ttk.Label(center, text=board.round_label, style="Center.TLabel").pack()
-        self._ttk.Label(
-            center, text=board.center_detail, style="BoardText.TLabel"
-        ).pack()
-        dora_line = self._ttk.Frame(center, style="Seat.TFrame")
-        dora_line.pack(anchor="center", pady=1)
-        self._ttk.Label(dora_line, text="ドラ", style="BoardText.TLabel").pack(
-            side="left", padx=(0, 3)
-        )
-        if board.dora_indicators:
-            for tile_label in board.dora_indicators:
-                self.tile_image_label(dora_line, tile_label).pack(side="left")
+    def update_options(self, **changes: Any) -> None:
+        """盤面はそのままに、見せ方だけを変えて描き直す。"""
+        shown = self._shown
+        if shown is None:
+            return
+        options = replace(shown.options, **changes)
+        if options == shown.options:
+            return
+        self._shown = replace(shown, options=options)
+        self.redraw()
+
+    @property
+    def actions(self) -> tuple[GuiActionView, ...]:
+        return () if self._shown is None else self._shown.actions
+
+    def move_selection(self, step: int) -> None:
+        """左右keyで選択肢を1つ動かす。未選択なら進む向きの端から始める。"""
+        shown = self._shown
+        if shown is None:
+            return
+        order = choice_order(shown.board, shown.actions)
+        if not order:
+            return
+        self._armed_option = None
+        selected = shown.options.selected_option
+        if selected in order:
+            index = (order.index(selected) + step) % len(order)
         else:
-            self._ttk.Label(dora_line, text="なし", style="BoardText.TLabel").pack(
-                side="left"
+            index = 0 if step > 0 else len(order) - 1
+        self.select_option(order[index])
+
+    def select_option(self, option_index: int | None) -> None:
+        self.update_options(selected_option=option_index)
+
+    def show_message(self, text: str) -> None:
+        """盤面を消し、卓の中央へ案内だけを出す。"""
+        self._shown = None
+        self._message = text
+        self.redraw()
+
+    def show_overlay(self, build: Callable[[int, int], Scene] | None) -> None:
+        """卓の上へ重ねる画面。表示中は背後の牌を操作できない。"""
+        self._overlay = build
+        self.redraw()
+
+    @property
+    def overlay_visible(self) -> bool:
+        return self._overlay is not None
+
+    # -- 描画 ---------------------------------------------------------------
+
+    def redraw(self) -> None:
+        width, height = self._size
+        if width < 2 or height < 2:
+            return
+        images: list[Any] = []
+        self.canvas.delete("scene")
+        self._draw_background(width, height)
+        hits: tuple[SceneHit, ...] = ()
+        shown = self._shown
+        if shown is not None:
+            scene = build_table_scene(
+                shown.board,
+                shown.actions,
+                width=width,
+                height=height,
+                options=replace(
+                    shown.options, show_point_difference=self._pointer_in_center
+                ),
             )
-        # 判断は独立行。ドラと同じ行へ置くと中央情報が横に広がり、
-        # 左右の席の河と重なるため。
-        self._ttk.Label(
-            center, text=f"判断: {board.decision_label}", style="BoardText.TLabel"
-        ).pack()
-
-        # 中央情報を組み立てたあとで、実寸に合わせてseatを置き直す。
-        place_seats_around_center(seat_frames, center)
-
-        clear_frame(hand)
-        tiles = self._ttk.Frame(hand)
-        tiles.pack(anchor="center")
-        discard_actions = hand_discard_actions(actions)
-        for value in board.hand_tiles:
-            self.tile_control(tiles, value, discard_actions.get(value)).pack(
-                side="left", padx=1
+            self._center_box = next(
+                item_bounds(item)
+                for item in scene.items
+                if isinstance(item, ScenePanel) and item.group == "center"
             )
-        if board.drawn_tile is not None:
-            self._ttk.Separator(tiles, orient="vertical").pack(
-                side="left", fill="y", padx=3
-            )
-            tsumogiri_action = drawn_tile_tsumogiri_action(actions, board.drawn_tile)
-            self.tile_control(tiles, board.drawn_tile, tsumogiri_action).pack(
-                side="left", padx=1
-            )
+            label = self._selected_label(shown)
+            if label is not None:
+                scene = emphasize_same_kind(scene, label)
+            self._draw(scene, images)
+            hits = scene.hits
+        elif self._message and self._overlay is None:
+            self._draw_message(width, height)
+        if self._overlay is not None:
+            overlay = self._overlay(width, height)
+            self._draw(overlay, images)
+            hits = overlay.hits
+        self._hits = hits
+        # 新しい画像を描き終えてから古い参照を手放し、表示の途切れを防ぐ。
+        self._images = images
 
-    def render_seat(self, frame: Any, seat: GuiSeatView) -> None:
-        """seatを、卓の外周側から中央側へ text情報 → 副露 → 河 の順で描画する。
+    def _selected_label(self, shown: _Shown) -> str | None:
+        selected = shown.options.selected_option
+        for action in shown.actions:
+            if action.option_index == selected:
+                return action.tile_label
+        return None
 
-        オンライン麻雀卓と同じく、名前 / 点数のtextと晒した副露は自分の外周側
-        に置き、河だけを中央へ向ける。`seat.position`ごとにpackする辺を変える
-        ことで、4席の河が中央を囲む。
-        """
-        clear_frame(frame)
-
-        status = f"{seat.label}  {seat.score}点"
-        if seat.riichi:
-            status += f" / {seat.riichi}"
-        self._ttk.Label(frame, text=status, style="SeatInfo.TLabel").pack(
-            side=seat_status_side(seat.position)
+    def _draw_background(self, width: int, height: int) -> None:
+        if self._background_size == (width, height):
+            return
+        self.canvas.delete("background")
+        felt = self._tk.PhotoImage(master=self.canvas, width=width, height=height)
+        # `copy -to`は指定範囲が元画像より大きいとき、継ぎ目なく繰り返す。
+        self.canvas.tk.call(
+            felt, "copy", self.sprites.felt(), "-to", 0, 0, width, height
         )
-
-        body = self._ttk.Frame(frame, style="Seat.TFrame")
-        body.pack(side=seat_part_side(seat.position))
-
-        melds_box = self._ttk.Frame(body, style="Seat.TFrame")
-        river_box = self._ttk.Frame(body, style="Seat.TFrame")
-        boxes = (
-            (melds_box, river_box)
-            if seat_melds_come_first(seat.position)
-            else (river_box, melds_box)
-        )
-        # 河と副露は隣り合うので、間だけ空ける。
-        for box, padx in zip(
-            boxes, ((0, MELD_RIVER_GAP), (MELD_RIVER_GAP, 0)), strict=True
+        images = [felt]
+        self.canvas.create_image(0, 0, image=felt, anchor="nw", tags="background")
+        band = max(24, min(width, height) // 6)
+        for x, y, w, h, alphas, vertical in (
+            (0, 0, width, band, (95, 0), True),
+            (0, height - band, width, band, (0, 110), True),
+            (0, 0, band, height, (85, 0), False),
+            (width - band, 0, band, height, (0, 85), False),
         ):
-            box.pack(side="left", anchor="n", padx=padx)
+            fade = self.sprites.fade(w, h, alphas, vertical=vertical)
+            images.append(fade)
+            self.canvas.create_image(x, y, image=fade, anchor="nw", tags="background")
+        self.canvas.tag_lower("background")
+        self._background = images
+        self._background_size = (width, height)
 
-        if seat.melds:
-            for meld in seat.melds:
-                self.render_meld(melds_box, meld)
-
-        if not seat.river:
-            self._ttk.Label(river_box, text="河 -", style="BoardText.TLabel").pack()
-        else:
-            for start in range(0, len(seat.river), RIVER_ROW_SIZE):
-                row = self._ttk.Frame(river_box, style="Seat.TFrame")
-                row.pack(anchor="w", pady=RIVER_ROW_GAP)
-                for cell in seat.river[start : start + RIVER_ROW_SIZE]:
-                    self.render_river_tile(row, cell).pack(
-                        side="left", padx=RIVER_TILE_GAP
-                    )
-
-    def render_meld(self, parent: Any, meld: GuiMeldView) -> None:
-        """副露を1組ずつ縦に積む。複数組でも横幅を増やさない。"""
-        box = self._ttk.Frame(parent, style="Seat.TFrame", padding=(0, 0, 0, 2))
-        box.pack(side="top", anchor="w")
-        self._ttk.Label(
-            box,
-            text=meld_caption(meld),
-            style="BoardText.TLabel",
-            font=("TkDefaultFont", 7),
-        ).pack(anchor="w")
-        tiles_row = self._ttk.Frame(box, style="Seat.TFrame")
-        tiles_row.pack()
-        for tile_label in meld.tiles:
-            self.tile_image_label(tiles_row, tile_label).pack(side="left")
-
-    def render_river_tile(self, parent: Any, cell: GuiRiverTile) -> Any:
-        box = self._ttk.Frame(parent, style="Seat.TFrame")
-        self.river_tile_image_label(
-            box, cell.tile, is_tsumogiri=cell.is_tsumogiri
-        ).pack()
-        caption = river_caption(cell)
-        if caption:
-            self._ttk.Label(
-                box,
-                text=caption,
-                style="BoardText.TLabel",
-                font=("TkDefaultFont", 6),
-            ).pack(pady=(0, 0))
-        return box
-
-    def tile_image(self, tile_label: str) -> Any:
-        """手牌sizeの牌画像。打牌選択の対象になるため一番大きい。"""
-        return self._tile_images.hand.get(tile_label)
-
-    def board_tile_image(self, tile_label: str) -> Any:
-        """副露 / ドラ表示牌sizeの牌画像。手牌より小さい。"""
-        return self._tile_images.board.get(tile_label)
-
-    def tile_image_label(self, parent: Any, tile_label: str) -> Any:
-        """卓上(副露 / ドラ表示牌)の牌画像label。緑の卓面へ直接置く。"""
-        return self._ttk.Label(
-            parent, image=self.board_tile_image(tile_label), style="BoardTile.TLabel"
+    def _draw_message(self, width: int, height: int) -> None:
+        self.canvas.create_text(
+            width // 2,
+            height // 2,
+            text=self._message,
+            fill=TEXT_MUTED,
+            font=(self._font_family, -max(14, height // 34)),
+            justify="center",
+            tags="scene",
         )
 
-    def river_tile_image(self, tile_label: str, *, is_tsumogiri: bool = False) -> Any:
-        """河牌画像。ツモ切りは白地をグレーにしたregistryから解決する。"""
-        registry = (
-            self._tile_images.river_tsumogiri
-            if is_tsumogiri
-            else self._tile_images.river
-        )
-        return registry.get(tile_label)
+    def _draw(self, scene: Scene, images: list[Any]) -> None:
+        canvas = self.canvas
+        for item in scene.items:
+            if isinstance(item, SceneText):
+                canvas.create_text(
+                    item.x,
+                    item.y,
+                    text=item.text,
+                    fill=item.color or TEXT_LIGHT,
+                    font=(
+                        self._font_family,
+                        -item.size,
+                        "bold" if item.bold else "normal",
+                    ),
+                    anchor=item.anchor,
+                    angle=item.angle,
+                    tags="scene",
+                )
+                continue
+            if isinstance(item, SceneRing):
+                canvas.create_rectangle(
+                    item.x,
+                    item.y,
+                    item.x + item.width,
+                    item.y + item.height,
+                    outline=item.color,
+                    width=item.thickness,
+                    tags="scene",
+                )
+                continue
+            if isinstance(item, SceneTile):
+                image = self.sprites.tile(
+                    item.label, item.width, item.quarter_turns, item.variant
+                )
+            elif isinstance(item, SceneStanding):
+                image = self.sprites.standing(item.width, item.quarter_turns)
+            else:
+                image = self.sprites.panel(item)
+            images.append(image)
+            canvas.create_image(item.x, item.y, image=image, anchor="nw", tags="scene")
 
-    def river_tile_image_label(
-        self, parent: Any, tile_label: str, *, is_tsumogiri: bool = False
-    ) -> Any:
-        """河牌のlabel。ツモ切りは牌の白地も背景もグレーで揃える。"""
-        return self._ttk.Label(
-            parent,
-            image=self.river_tile_image(tile_label, is_tsumogiri=is_tsumogiri),
-            style="TsumogiriTile.TLabel" if is_tsumogiri else "BoardTile.TLabel",
-        )
+    # -- 入力 ---------------------------------------------------------------
 
-    def tile_control(
-        self, parent: Any, value: str, action: GuiActionView | None
-    ) -> Any:
-        """legal打牌に対応する表示牌画像はbuttonへ、それ以外はlabelのままにする。"""
-        photo = self.tile_image(value)
-        select = self._on_select_action
-        if action is None or select is None:
-            return self._ttk.Label(parent, image=photo, style="TileImage.TLabel")
-        return self._ttk.Button(
-            parent,
-            image=photo,
-            style="TileImage.TButton",
-            command=lambda index=action.option_index: select(index),
+    def _on_configure(self, event: Any) -> None:
+        """window resize中は毎回合成し直さず、止まってから描き直す。"""
+        size = (int(event.width), int(event.height))
+        if size == self._size:
+            return
+        first = self._size == (0, 0)
+        self._size = size
+        if first:
+            self.redraw()
+            return
+        if self._resize_job is not None:
+            self.canvas.after_cancel(self._resize_job)
+        self._resize_job = self.canvas.after(_RESIZE_DELAY_MS, self._finish_resize)
+
+    def _finish_resize(self) -> None:
+        self._resize_job = None
+        self.redraw()
+
+    def _hit(self, x: float, y: float) -> SceneHit | None:
+        for hit in reversed(self._hits):
+            if hit.contains(x, y):
+                return hit
+        return None
+
+    def _is_active(self, hit: SceneHit) -> bool:
+        if hit.command is not None:
+            return self._on_command is not None
+        return self._on_select_action is not None
+
+    def _on_motion(self, event: Any) -> None:
+        hit = self._hit(event.x, event.y)
+        if hit is not None and not self._is_active(hit):
+            hit = None
+        self.canvas.configure(cursor="hand2" if hit is not None else "")
+        self._track_center(event.x, event.y)
+        if self._overlay is not None or self._armed_option is not None:
+            return
+        if hit is not None and hit.option_index is not None:
+            self.select_option(hit.option_index)
+        elif self._shown is not None and self._on_select_action is not None:
+            self.select_option(None)
+
+    def _track_center(self, x: float, y: float) -> None:
+        """中央の情報欄へ重ねている間だけ、点数を自分との差で見せる。"""
+        left, top, right, bottom = self._center_box
+        inside = (
+            self._shown is not None
+            and self._overlay is None
+            and left <= x < right
+            and top <= y < bottom
         )
+        if inside != self._pointer_in_center:
+            self._pointer_in_center = inside
+            self.redraw()
+
+    def _on_leave(self, _event: Any) -> None:
+        self._track_center(-1, -1)
+        if self._overlay is None and self._armed_option is None:
+            self.select_option(None)
+
+    def _on_click(self, event: Any) -> None:
+        # 選択欄などからfocusを戻し、keyでの操作を続けられるようにする。
+        self.canvas.focus_set()
+        hit = self._hit(event.x, event.y)
+        if hit is None or not self._is_active(hit):
+            if self._armed_option is not None:
+                self._armed_option = None
+                self.select_option(None)
+            elif self._on_background_click is not None:
+                self._on_background_click()
+            return
+        if hit.command is not None:
+            assert self._on_command is not None
+            self._on_command(hit.command)
+            return
+        assert hit.option_index is not None and self._on_select_action is not None
+        if (
+            self.confirm_discards
+            and hit.group == "hand"
+            and self._armed_option != hit.option_index
+        ):
+            self._armed_option = hit.option_index
+            self.select_option(hit.option_index)
+            return
+        self._on_select_action(hit.option_index)
+
+    # -- 先読み -------------------------------------------------------------
+
+    def preload_faces(self) -> None:
+        """操作を止めないよう、牌の絵柄をidle時に1枚ずつ読んでおく。"""
+        pending = iter(TILE_ASSET_FILENAMES)
+
+        def load_next() -> None:
+            label = next(pending, None)
+            if label is None:
+                return
+            self.sprites.preload(label)
+            self.canvas.after(_PRELOAD_DELAY_MS, load_next)
+
+        self.canvas.after(_PRELOAD_DELAY_MS, load_next)

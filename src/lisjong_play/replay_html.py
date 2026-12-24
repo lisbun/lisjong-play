@@ -18,7 +18,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from lisjong_play.gui_board import GUI_RIVER_LEGEND, RIVER_ROW_SIZE
+from lisjong_play.gui_board import GUI_RIVER_LEGEND
 from lisjong_play.html_board import (
     BOARD_CSS,
     BOARD_MARKUP,
@@ -33,6 +33,7 @@ from lisjong_play.replay_source import (
     ReplayTimeline,
     load_replay_timeline,
 )
+from lisjong_play.table_scene import RIVER_ROW_SIZE
 from lisjong_play.tile_images import TileImageAssetError
 
 PAYLOAD_ELEMENT_ID = "replay-data"
