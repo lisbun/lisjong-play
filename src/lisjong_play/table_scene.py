@@ -29,6 +29,8 @@ from lisjong_play.gui_model import (
     TablePosition,
 )
 from lisjong_play.tile_art import (
+    TILE_ASPECT,
+    TILE_DEPTH,
     Color,
     TileMetrics,
     TileVariant,
@@ -57,6 +59,31 @@ _HAND_WIDTH = 1.68
 _MARGIN = 0.22
 _SMALL_TILE = 0.8
 _OPEN_HAND_TILE = 0.92
+
+#: HTML版の卓(`html_board`)が同じ比率で並べるための寸法。単位は同じくunit。
+#: 幅は手前の手牌14枚、高さは手前の手牌までを含む卓全体に合わせてある。
+TABLE_PROPORTIONS: dict[str, float] = {
+    "width": 25.2,
+    "height": 23.5,
+    "centerY": round(_MARGIN + _SEAT_EDGE, 3),
+    "centerHalf": _CENTER_HALF,
+    "stickGap": _STICK_GAP,
+    "rowPitch": _ROW_PITCH,
+    "riverRows": RIVER_ROWS,
+    "riverEnd": round(_RIVER_END, 3),
+    "handStart": round(_HAND_START, 3),
+    "seatBand": _SEAT_BAND,
+    "seatEdge": round(_SEAT_EDGE, 3),
+    "actionRow": _ACTION_ROW,
+    "handLift": _HAND_LIFT,
+    "handWidth": _HAND_WIDTH,
+    "smallTile": _SMALL_TILE,
+    "openHandTile": _OPEN_HAND_TILE,
+    "tileAspect": TILE_ASPECT,
+    "tileDepth": TILE_DEPTH,
+    "fullHand": FULL_HAND_TILES,
+    "doraSlots": DORA_SLOTS,
+}
 
 # 画面が広くても牌が大きくなりすぎない上限と、読める下限(px)。
 MAX_UNIT = 64
@@ -754,8 +781,6 @@ class _SceneBuilder:
             - metrics.height
             - metrics.depth,
         )
-        self.hand_left, self.hand_top, self.hand_right = left, top, left + round(span)
-
         if seat.melds:
             meld = tile_metrics(meld_width)
             groups = [self._meld_cells(m, seat, meld)[1] for m in seat.melds]
@@ -763,6 +788,8 @@ class _SceneBuilder:
             hand_end = left + slots * width
             right = max(left + span, hand_end + needed)
             right = min(right, self.width - margin)
+            # 副露が画面の右端で止まるときは、手牌の側を左へ寄せて空ける。
+            left = min(left, int(right - needed - slots * width))
             outer = top + metrics.height + metrics.depth - meld.depth - self.center[1]
             self._add_melds(seat, right - self.center[0], outer, meld_width, needed + 1)
 

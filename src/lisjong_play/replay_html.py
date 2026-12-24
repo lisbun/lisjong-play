@@ -232,21 +232,28 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
   </header>
   __BOARD__
   <nav class="controls">
-    <button type="button" data-nav="first">|&lt; 先頭</button>
-    <button type="button" data-nav="previous_round">&lt;&lt; 前局</button>
-    <button type="button" data-nav="previous">&lt; 前へ</button>
-    <button type="button" data-nav="next">次へ &gt;</button>
-    <button type="button" data-nav="next_round">次局 &gt;&gt;</button>
-    <button type="button" id="play" class="play">▶ 再生</button>
-    <label>速度 <select id="speed"></select></label>
     <input id="scrub" type="range" min="0" value="0" aria-label="手順">
+    <button type="button" data-nav="first">先頭</button>
+    <button type="button" data-nav="previous_round">前の局</button>
+    <button type="button" data-nav="previous">1手戻る</button>
+    <button type="button" data-nav="next">1手進む</button>
+    <button type="button" data-nav="next_round">次の局</button>
+    <button type="button" id="play" class="primary">再生</button>
+    <label>速度 <select id="speed"></select></label>
+    <label>手前に置く席 <select id="viewpoint">
+      <option value="">手番の席</option>
+      <option>P1</option><option>P2</option><option>P3</option><option>P4</option>
+    </select></label>
   </nav>
-  <div id="position" class="position"></div>
-  <div id="legend" class="legend"></div>
-  <section class="info-box">
+  <div class="notes">
+    <div id="position" class="position"></div>
+    <div id="legend" class="legend"></div>
+    <div class="legend">← → 1手 / PageUp PageDown 局 / Home 先頭 / Space 再生・停止 / V 手前に置く席</div>
+  </div>
+  <aside class="info-box">
     <div class="caption">局結果 / 半荘結果 / record情報</div>
     <pre id="info"></pre>
-  </section>
+  </aside>
 </main>
 <script type="application/json" id="__PAYLOAD_ID__">__PAYLOAD__</script>
 <script>__SCRIPT__</script>
@@ -257,8 +264,9 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
 _HAND_CAPTION = "このdecision seatの手牌（recordが保持する範囲）"
 
 _CSS = """
-.controls .play { margin-left: 10px; }
-.controls input[type=range] { flex: 1 1 160px; }
+:root { --viewer-chrome: 240px; }
+.controls input[type=range] { flex: 1 0 100%; accent-color: var(--accent); }
+.controls .primary { min-width: 92px; }
 """
 
 _SCRIPT = """
@@ -276,10 +284,11 @@ _SCRIPT = """
   const board = createBoardRenderer(
     (label) => data.tiles[label], data.river_row_size);
   const el = board.el;
+  const viewpoint = document.getElementById("viewpoint");
 
   function render() {
     const frame = frames[index];
-    board.render(frame.board);
+    board.render(frame.board, viewpoint.value || null);
     document.getElementById("position").textContent = frame.position_text;
     document.getElementById("info").textContent = [
       data.rounds[frame.round_index].result_text,
@@ -288,7 +297,7 @@ _SCRIPT = """
     ].join("\\n\\n");
     document.getElementById("scrub").value = String(index);
     document.getElementById("play").textContent =
-      playing ? "⏸ 一時停止" : "▶ 再生";
+      playing ? "一時停止" : "再生";
     const nav = (name) => document.querySelector('[data-nav="' + name + '"]');
     nav("first").disabled = index === 0;
     nav("previous").disabled = index === 0;
@@ -360,6 +369,7 @@ _SCRIPT = """
     speedIndex = Number(speed.value);
     if (playing) schedule();
   });
+  viewpoint.addEventListener("change", render);
   const scrub = document.getElementById("scrub");
   scrub.max = String(last);
   scrub.addEventListener("input", () => moveTo(Number(scrub.value)));
@@ -375,6 +385,10 @@ _SCRIPT = """
       if (event.target instanceof HTMLButtonElement) return;
       event.preventDefault();
       togglePlayback();
+    } else if (event.key.toLowerCase() === "v" && !event.ctrlKey && !event.metaKey) {
+      viewpoint.selectedIndex =
+        (viewpoint.selectedIndex + 1) % viewpoint.options.length;
+      render();
     } else if (keys[event.key] !== undefined) {
       event.preventDefault();
       moveTo(moves[keys[event.key]]());

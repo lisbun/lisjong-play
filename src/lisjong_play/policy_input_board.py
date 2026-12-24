@@ -33,6 +33,8 @@ from lisjong.policy_contract import (
     Seat,
     TsumoAction,
 )
+from lisjong_engine.dora import dora_tile_type
+from lisjong_engine.tile import TileCategory, TileType
 
 from lisjong_play.gui_model import (
     TABLE_POSITIONS,
@@ -130,6 +132,17 @@ def tile_label(tile: Any) -> str:
             f"category={category!r} rank={rank!r} is_red={is_red!r}"
         )
     return label
+
+
+def _dora_label(indicator: Any) -> str:
+    """表示牌が指すドラの牌label。対応規則はengineの公開関数へ委ねる。"""
+    tile_type = indicator.tile_type
+    dora = dora_tile_type(
+        TileType(TileCategory(tile_type.category.value), int(tile_type.rank))
+    )
+    if dora.category is TileCategory.HONOR:
+        return _HONOR_LABELS[dora.rank]
+    return f"{dora.rank}{_SUIT_SUFFIX[dora.category.value]}"
 
 
 def tile_sort_key(tile: Any) -> tuple[int, int, bool]:
@@ -304,6 +317,7 @@ def build_policy_input_board_view(
         riichi_sticks=int(round_state.riichi_sticks),
         live_wall_remaining=int(round_state.live_wall_tiles_remaining),
         active_position="bottom",
+        dora_tiles=tuple(_dora_label(tile) for tile in round_state.dora_indicators),
     )
 
 

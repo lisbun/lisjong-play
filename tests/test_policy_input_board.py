@@ -115,6 +115,7 @@ class InformationBoundaryTest(unittest.TestCase):
         self.assertEqual(1, sum(seat.is_dealer for seat in view.seats))
         self.assertEqual("東", next(s.wind for s in view.seats if s.is_dealer))
         self.assertEqual("bottom", view.hand_position)
+        self.assertEqual((("5m",), ("6m",)), (view.dora_indicators, view.dora_tiles))
 
     def test_only_the_newest_recorded_discard_is_marked_latest(self) -> None:
         source = policy_input(discards=3)

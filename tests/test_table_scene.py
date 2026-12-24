@@ -194,6 +194,18 @@ class SceneGeometryTest(unittest.TestCase):
                 assert melds is not None and hand is not None
                 self.assertGreaterEqual(hand[1] - melds[3], scene.unit * 0.4)
 
+    def test_four_own_kans_never_cover_the_hand(self) -> None:
+        kakan = GuiMeldView("加槓", ("5m", "5m", "5m", "5mr"), "P3", "5m")
+        for size in (*SIZES, (900, 860)):
+            for meld in (KAN, kakan):
+                with self.subTest(size=size, meld=meld.type_label):
+                    value = board(
+                        {"bottom": {"melds": (meld,) * 4}}, hand_tiles=("東",)
+                    )
+                    scene = build(value, discard_actions(value), size)
+                    self.assert_inside(scene)
+                    self.assert_separated(scene, ["hand", "meld:bottom"])
+
     def test_too_small_a_window_keeps_a_readable_minimum(self) -> None:
         self.assertGreaterEqual(build(board(), (), (300, 200)).unit, 14)
 

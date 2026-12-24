@@ -19,7 +19,7 @@ Color = tuple[int, int, int]
 TileVariant = Literal["normal", "tsumogiri", "called", "disabled", "highlight"]
 
 TILE_ASPECT = 1.36
-_DEPTH_RATIO = 0.15
+TILE_DEPTH = 0.15
 _FACE_WIDTH_RATIO = 0.82
 _STANDING_RATIO = 0.62
 
@@ -102,7 +102,7 @@ def tile_metrics(width: int) -> TileMetrics:
     return TileMetrics(
         width=width,
         height=round(width * TILE_ASPECT),
-        depth=max(2, round(width * _DEPTH_RATIO)),
+        depth=max(2, round(width * TILE_DEPTH)),
     )
 
 
