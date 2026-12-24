@@ -110,6 +110,7 @@ _START_MESSAGE = "配牌しています…"
 _RETURN_TO_RESULT_PROMPT = "クリックか Enter で結果へ戻る"
 # 演出を飛ばすclickが、直後に現れた手牌やbuttonへ当たるのを防ぐ秒数。
 _INPUT_GUARD_SECONDS = 0.2
+_RESULT_GUARD_SECONDS = 0.6
 _RANDOM_SEED_LIMIT = 1_000_000_000
 _OWN_NAME = "P1"
 
@@ -189,7 +190,7 @@ class _TkGuiApplication:
             tk,
             self._shell.table_area,
             on_select_action=self._select_with_pointer,
-            on_command=self._run_command,
+            on_command=self._run_with_pointer,
             on_background_click=self._advance_by_click,
             font_family=self._font_family,
         )
@@ -323,6 +324,10 @@ class _TkGuiApplication:
     def _show_help(self) -> None:
         self._help_visible = True
         self._refresh_overlay()
+
+    def _run_with_pointer(self, command: str) -> None:
+        if self._clock() >= self._input_ready_at:
+            self._run_command(command)
 
     def _run_command(self, command: str) -> None:
         if command == COMMAND_CLOSE_HELP:
@@ -476,11 +481,13 @@ class _TkGuiApplication:
             self._win_index = 0
             self._viewing_table = False
             self._skipping = False
+            self._input_ready_at = self._clock() + _RESULT_GUARD_SECONDS
             self._refresh_overlay()
             return
         if isinstance(event, MatchCompleted):
             self._shell.log.append(event.text, separator=True)
             self._match_result = event.result
+            self._input_ready_at = self._clock() + _RESULT_GUARD_SECONDS
             self._refresh_overlay()
             return
         if isinstance(event, SessionFinished):
@@ -621,11 +628,12 @@ class _TkGuiApplication:
         elif self._menu_visible:
             self._start_session()
         elif self._match_result is not None:
-            self._run_command(COMMAND_NEW_SEED)
+            if self._clock() >= self._input_ready_at:
+                self._run_command(COMMAND_NEW_SEED)
         elif self._round_result is not None:
             if self._viewing_table:
                 self._return_to_result()
-            else:
+            elif self._clock() >= self._input_ready_at:
                 self._continue_after_round()
         elif self._request is not None:
             selected = self._renderer.selected_option

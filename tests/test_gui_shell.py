@@ -27,7 +27,13 @@ class OpenRootTest(unittest.TestCase):
                 width, height = window_size(*screen)
                 self.assertLessEqual(width, screen[0])
                 self.assertLessEqual(height, screen[1])
-                self.assertGreaterEqual((width, height), (900, 620))
+                self.assertGreaterEqual(width, 1000)
+                self.assertGreaterEqual(height, 620)
+
+    def test_a_scaled_screen_gets_a_proportionally_larger_window(self) -> None:
+        self.assertEqual((2640, 1720), window_size(3840, 2160, 2.0))
+        # 拡大表示しても、画面からはみ出す大きさでは開かない。
+        self.assertEqual((1860, 970), window_size(1920, 1080, 1.5))
 
     def test_known_japanese_fonts_are_preferred_in_order(self) -> None:
         self.assertEqual("Meiryo", choose_font_family(("Arial", "IPAGothic", "Meiryo")))
@@ -51,6 +57,16 @@ class ShortcutTest(unittest.TestCase):
         handler, called = self.bound(blocked=True)
         self.assertIsNone(handler(Mock()))
         self.assertEqual([], called)
+
+    def test_letters_also_work_with_caps_lock(self) -> None:
+        root = Mock()
+        bind_shortcuts(
+            root, {"<Key-l>": Mock(), "<Key-1>": Mock()}, blocked=lambda: False
+        )
+        self.assertEqual(
+            ["<Key-l>", "<Key-L>", "<Key-1>"],
+            [call.args[0] for call in root.bind.call_args_list],
+        )
 
     def test_only_input_fields_block_shortcuts(self) -> None:
         for name, expected in (

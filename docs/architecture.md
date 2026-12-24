@@ -106,6 +106,19 @@ next-round button     --- confirm ---> callback returns
 
 Only the main thread touches Tk widgets. Window close releases a pending Human decision or round confirmation. This is a concrete Tk boundary, not a generic asynchronous frontend protocol.
 
+### Showing AI turns one at a time
+
+The engine is never slowed down for presentation. The worker keeps publishing events, and the Tk side queues them and shows them at the selected pace.
+
+```text
+ordered RoundProgressFact -> build_gui_progress() -> interim board, short hold
+SeatObservation           -> build_gui_board_view() -> authoritative board
+```
+
+`gui_progress` applies one delivered progress fact to the last shown board so that a discard, call, or riichi is visible when it happens. The interim board is presentation only. The next `SeatObservation` always replaces it, and a fact that does not fit the shown board is left for that snapshot instead of being guessed. Past actions are never inferred by diffing snapshots.
+
+A reaction whose only legal action is Pass is answered as soon as it arrives, before its turn on screen. The optional automatic answers (`AutomationSettings`) choose only among the engine-provided options: Pass when every other option is a call on another seat's discard, and tsumogiri when it is the only legal action. An option that wins the round disables both.
+
 ### Human result presentation
 
 Round completion presentation consumes `lisjong-engine.round_completion.RoundCompletionFact` as the player-safe authority. `lisjong-play` does not inspect private `CompletedRound` / `RoundState`, recalculate scoring or dora, infer hidden information, or choose among scoring interpretations.
@@ -131,6 +144,21 @@ RiichiLab live source ──────┘
 
 Every source produces the same `GuiBoardView`; the renderer does not know which source produced it. Rivers, melds, riichi state, scores, round metadata, and dora indicators are drawn once, in one place.
 
+The renderer is split so that the layout can be checked without a display:
+
+```text
+GuiBoardView + GuiActionView values
+        v
+table_scene     Tk-free layout: positioned tiles, panels, text, click areas
+        v
+gui_board       draws the scene on one Tk canvas; reports the chosen option index
+tile_art        Tk-free pixel composition of tile and panel images
+gui_shell       window, colors, toolbar, side panel, and shortcuts shared by the Tk apps
+overlay_scene   Human Play start / result / help screens on top of the table
+```
+
+Click areas exist only for the `GuiActionView` values passed in, so a source that passes none, or has no selection callback, cannot act on the game. An unknown tile label, action variant, or meld source fails closed.
+
 Two board projections feed the renderer, one per input contract:
 
 ```text
@@ -143,7 +171,7 @@ PolicyInput (lisjong / Arena)     -> build_policy_input_board_view()
 
 `policy_input_board` holds the second one. Replay Viewer and the RiichiLab live source consume the same player-safe `PolicyInput` shape, so the tile / meld / river / seat-order / `InternalAction` label conversions live there once instead of being duplicated per source. It projects exactly one `PolicyInput` into exactly one board and takes the heading string from its caller; it does not interpret decision semantics.
 
-`build_gui_board_view()` takes an optional `orientation_seat`, which chooses only which seat sits at the table's `bottom` position. Human Play and Replay leave it unset and keep their existing viewer-relative orientation. It does not change which concealed hand the view carries. `build_policy_input_board_view()` always places the `PolicyInput`'s own `self_seat` at `bottom`, which is the deciding seat for Replay and the bound bot seat for RiichiLab live.
+`build_gui_board_view()` takes an optional `orientation_seat`, which chooses only which seat sits at the table's `bottom` position. Human Play leaves it unset and keeps the viewer-relative orientation. It does not change which concealed hand the view carries. `build_policy_input_board_view()` always places the `PolicyInput`'s own `self_seat` at `bottom`, which is the deciding seat for Replay and the bound bot seat for RiichiLab live. `orient_board()` turns an already built board so that a chosen seat sits at `bottom`; Replay uses it for its seat selection. It moves the seating only: `hand_position` keeps pointing at the seat that owns the shown hand.
 
 Do not add a generic `ViewerState` abstraction merely because four sources exist. Extract only concrete common presentation semantics demonstrated by real consumers.
 
@@ -238,9 +266,11 @@ This is not a commitment to a generic Arena-owned runtime. Reconsider extraction
 
 Tile artwork is provided by the vendored FluffyStuff/riichi-mahjong-tiles assets; exact provenance is recorded in `src/lisjong_play/assets/tiles/THIRD_PARTY_NOTICE.md`.
 
-The shared renderer receives a `BoardTileImages` bundle with separate registries for Human-hand tiles, board-side meld / dora tiles, river tiles, and desaturated tsumogiri river tiles. Hand tiles are the largest because they are interactive; board-side tiles are smaller; river tiles are smallest to preserve the six-tiles-per-row layout. Tsumogiri is a presentation-only grayscale treatment in the GUI, while the CLI retains its `*` text marker.
+The PNGs hold only the drawing. `tile_art` scales it, places it on a tile body with visible thickness, and turns it toward its seat; `SpriteStore` caches the result per label, width, direction, and state. Both use the standard library and Tk only.
 
-Seats are positioned around the measured center block. Name / score text and exposed melds stay on the outer side of each seat, while the river faces the center and grows outward. The renderer derives the center clearance from the current center block dimensions and keeps extra horizontal clearance for the left and right seats, so variable text width does not crowd the side rivers. This layout is shared by live Human Play and Replay Viewer and does not change engine or replay semantics.
+The table is laid out in units of one river tile, measured from the center. Each seat is placed once in its own coordinates (right along the seat, outward from the center) and rotated by quarter turns, so all four seats follow one set of rules. The unit is the largest that fits the window. River tiles break after six per row; a longer last row overlaps its tiles before it reaches the neighboring seat. Other seats' concealed tiles are drawn face down, and their count comes only from the public melds.
+
+Tsumogiri is a gray tile in the GUI and a `*` marker in the CLI. The called tile's position in a meld shows its source seat. These are presentation rules and do not change engine or replay semantics.
 
 ## Spectator boundary
 
@@ -380,7 +410,7 @@ Arena ranked worker (non-daemon)
 - **Lifecycle.** Ctrl+C stops the server, detaches the presentation buffer, and joins the non-daemon worker, so the hanchan finishes under Arena's lifecycle exactly as when the Tk window is closed. A browser tab has no lifecycle effect.
 - **Information.** `/state` carries the same player-visible frame, counters, terminal facts, and secret-safe worker status as the Tk viewer. The token is never placed on a payload, the page, or console output.
 
-`lisjong_play.html_board` holds the HTML board markup / CSS / drawing script shared by this page and the static HTML Replay export, in the same way `GuiBoardRenderer` is shared by the Tk surfaces. Only the tile source differs (data URIs in the static file, `/tiles/...` on the local server).
+`lisjong_play.html_board` holds the HTML board markup / CSS / drawing script shared by this page and the static HTML Replay export, in the same way `GuiBoardRenderer` is shared by the Tk surfaces. Only the tile source differs (data URIs in the static file, `/tiles/...` on the local server). Its layout uses the same seat-local coordinates as `table_scene` and takes its dimensions from `TABLE_PROPORTIONS`, so the browser and Tk tables keep the same arrangement.
 
 ## Non-goals of the current architecture
 

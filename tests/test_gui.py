@@ -3,6 +3,8 @@
 import time
 import unittest
 from collections.abc import Callable
+from functools import partial
+from itertools import count
 from typing import Any
 from unittest.mock import Mock, patch
 
@@ -367,6 +369,7 @@ class PlaybackTest(ApplicationCase):
     def test_the_round_heading_is_logged_before_its_first_events(self) -> None:
         self.feed(RoundCompleted("東1局 終了", 9, result()))
         self.feed(elapsed=5)
+        self.now += 1
         self.root.press("<Return>")
         self.feed(self.discard("P2", "9s"))
         self.feed(self.request(2, pass_action(0), round_label="東2局 0本場"), elapsed=5)
@@ -383,6 +386,7 @@ class ResultTest(ApplicationCase):
     def finish_round(self, confirmation: int | None, *wins: Any) -> None:
         self.feed(RoundCompleted("東1局 終了", confirmation, result(*wins)))
         self.feed(elapsed=5)
+        self.now += 1
 
     def test_the_result_waits_for_the_winning_call(self) -> None:
         self.feed(RoundCompleted("東1局 終了", 9, result(win())))
@@ -403,6 +407,28 @@ class ResultTest(ApplicationCase):
         self.assertEqual([9], self.bridge.confirmed)
         self.feed()
         self.assertIsNotNone(self.app._request)
+
+    def test_input_meant_to_skip_the_animation_does_not_close_the_result(self) -> None:
+        self.feed(RoundCompleted("東1局 終了", 9, result(win())))
+        self.feed(elapsed=5)
+        self.root.press("<Return>")
+        self.app._run_with_pointer("continue")
+        self.assertEqual([], self.bridge.confirmed)
+
+        self.now += 1
+        self.app._run_with_pointer("continue")
+        self.assertEqual([9], self.bridge.confirmed)
+
+    def test_enter_right_after_the_last_round_keeps_the_final_result(self) -> None:
+        self.finish_round(None)
+        self.root.press("<Return>")
+        self.feed(MatchCompleted("最終結果", MATCH), SessionFinished())
+        self.root.press("<Return>")
+        self.assertEqual(1, len(self.bridges))
+
+        self.now += 1
+        self.root.press("<Return>")
+        self.assertEqual(2, len(self.bridges))
 
     def test_confirming_twice_is_harmless(self) -> None:
         self.finish_round(9)
@@ -499,6 +525,8 @@ class WholeMatchTest(unittest.TestCase):
                 scrolledtext=Mock(),
                 seed=4,
                 opponent="minimal",
+                # 演出や誤操作防止の待ち時間を、実時間では待たない。
+                clock=partial(next, count()),
             )
         app._speed_var.set("即時")
         app._start_session()

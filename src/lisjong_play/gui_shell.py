@@ -31,6 +31,10 @@ _FONT_FAMILIES = (
 )
 _NAMED_FONTS = ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkHeadingFont")
 SIDE_PANEL_WIDTH = 34
+# 操作欄の選択肢がすべて入る幅。
+_MIN_WIDTH = 1000
+_MIN_HEIGHT = 620
+_STANDARD_DPI = 96
 
 
 class GuiUnavailableError(RuntimeError):
@@ -64,11 +68,16 @@ def _enable_sharp_rendering() -> None:
         return
 
 
-def window_size(screen_width: int, screen_height: int) -> tuple[int, int]:
-    """taskbarや枠の分を残して、画面へ収まる初期windowのsize。"""
+def window_size(
+    screen_width: int, screen_height: int, scale: float = 1.0
+) -> tuple[int, int]:
+    """taskbarや枠の分を残して、画面へ収まる初期windowのsize。
+
+    `scale`は画面の表示倍率。高解像度の画面でも同じ見かけの大きさで開く。
+    """
     return (
-        min(1320, max(900, screen_width - 60)),
-        min(860, max(620, screen_height - 110)),
+        min(round(1320 * scale), max(_MIN_WIDTH, screen_width - 60)),
+        min(round(860 * scale), max(_MIN_HEIGHT, screen_height - 110)),
     )
 
 
@@ -82,9 +91,14 @@ def open_root(tk: Any, *, title: str) -> Any:
             "GUI displayを初期化できません。desktop sessionで実行してください。"
         ) from error
     root.title(title)
-    width, height = window_size(root.winfo_screenwidth(), root.winfo_screenheight())
+    scale = max(1.0, root.winfo_fpixels("1i") / _STANDARD_DPI)
+    width, height = window_size(
+        root.winfo_screenwidth(), root.winfo_screenheight(), scale
+    )
     root.geometry(f"{width}x{height}")
-    root.minsize(900, 620)
+    root.minsize(
+        min(width, round(_MIN_WIDTH * scale)), min(height, round(_MIN_HEIGHT * scale))
+    )
     root.configure(background=BACKGROUND)
     return root
 
@@ -133,7 +147,7 @@ def configure_styles(style: Any) -> None:
     style.configure("Muted.TLabel", foreground=TEXT_SUBTLE)
     style.configure("Heading.TLabel", foreground=HIGHLIGHT)
     style.configure(
-        "TButton", background=SURFACE_RAISED, padding=(10, 5), borderwidth=1
+        "TButton", background=SURFACE_RAISED, padding=(12, 5), borderwidth=1, width=0
     )
     style.map(
         "TButton",
@@ -284,7 +298,10 @@ class TableShell:
 def bind_shortcuts(
     root: Any, bindings: dict[str, Callable[[], None]], *, blocked: Callable[[], bool]
 ) -> None:
-    """window全体のkey操作。文字入力中や選択欄の操作中は横取りしない。"""
+    """window全体のkey操作。文字入力中や選択欄の操作中は横取りしない。
+
+    英字は、CapsLock中でも同じ操作になるよう大文字でも受け取る。
+    """
 
     def bind(sequence: str, command: Callable[[], None]) -> None:
         def handle(_event: Any) -> str | None:
@@ -294,6 +311,9 @@ def bind_shortcuts(
             return "break"
 
         root.bind(sequence, handle)
+        key = sequence.removeprefix("<Key-").removesuffix(">")
+        if len(key) == 1 and key.isalpha():
+            root.bind(f"<Key-{key.upper()}>", handle)
 
     for sequence, command in bindings.items():
         bind(sequence, command)

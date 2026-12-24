@@ -925,7 +925,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
   __BOARD__
   <nav class="controls">
     <button type="button" id="pause">表示のみ一時停止</button>
-    <button type="button" id="step" disabled>ステップ</button>
+    <button type="button" id="step" disabled>1手進める</button>
     <button type="button" id="follow" disabled>最新へ追従</button>
     <span id="frame" class="frame"></span>
   </nav>

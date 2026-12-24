@@ -86,7 +86,7 @@ TABLE_PROPORTIONS: dict[str, float] = {
 }
 
 # 画面が広くても牌が大きくなりすぎない上限と、読める下限(px)。
-MAX_UNIT = 64
+MAX_UNIT = 88
 MIN_UNIT = 14
 
 TEXT_LIGHT = "#f3f1e7"
