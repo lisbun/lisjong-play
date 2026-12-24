@@ -25,6 +25,7 @@ from tests._board_fixtures import (
     discard_actions,
     fake_tk,
     pass_action,
+    river_tile,
 )
 from tests.test_overlay_scene import MATCH, result, win
 
@@ -57,12 +58,14 @@ class FakeRoot:
         self.bindings: dict[str, Callable[[Any], Any]] = {}
         self.focus: Any = None
         self.destroyed = False
+        self.scheduled = 0
         self.fullscreen: list[bool] = []
 
     def bind(self, sequence: str, handler: Callable[[Any], Any]) -> None:
         self.bindings[sequence] = handler
 
     def after(self, _delay: int, _callback: Callable[[], None]) -> str:
+        self.scheduled += 1
         return "job"
 
     def protocol(self, _name: str, _handler: Callable[[], None]) -> None:
@@ -372,9 +375,81 @@ class PlaybackTest(ApplicationCase):
         self.now += 1
         self.root.press("<Return>")
         self.feed(self.discard("P2", "9s"))
-        self.feed(self.request(2, pass_action(0), round_label="東2局 0本場"), elapsed=5)
+        self.feed(
+            self.request(
+                2,
+                pass_action(0),
+                seats={"right": {"river": (river_tile("9s", latest=True),)}},
+                round_label="東2局 0本場",
+            ),
+            elapsed=5,
+        )
 
+        self.assertEqual("── 東2局 0本場 ──", self.log()[-1])
+        self.feed(elapsed=5)
         self.assertEqual(["── 東2局 0本場 ──", "P2 打 9s"], self.log()[-2:])
+
+
+class RoundOpeningTest(ApplicationCase):
+    """自分の最初の盤面より前の打牌も、配牌直後の卓から順に見せる。"""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.start()
+        self.early = (self.discard("P2", "9s"), self.discard("P3", "8s"))
+        self.first = self.request(
+            1,
+            seats={
+                "right": {"river": (river_tile("9s"),)},
+                "top": {"river": (river_tile("8s", latest=True),)},
+            },
+        )
+
+    def rivers(self) -> tuple[list[str], list[str]]:
+        return self.river("P2"), self.river("P3")
+
+    def test_discards_before_the_first_choice_appear_one_at_a_time(self) -> None:
+        self.feed(*self.early)
+        self.assertIsNone(self.renderer.board)
+
+        self.feed(self.first)
+        self.assertEqual(([], []), self.rivers())
+        self.assertIsNone(self.app._request)
+
+        self.feed(elapsed=1.1)
+        self.assertEqual((["9s"], []), self.rivers())
+        self.feed(elapsed=1.1)
+        self.assertEqual((["9s"], ["8s"]), self.rivers())
+        self.feed(elapsed=1.1)
+        self.assertIsNotNone(self.app._request)
+        self.assertEqual(["── 東1局 0本場 ──", "P2 打 9s", "P3 打 8s"], self.log()[-3:])
+
+    def test_space_skips_the_opening_too(self) -> None:
+        self.feed(*self.early, self.first)
+        self.root.press("<space>")
+
+        self.assertEqual((["9s"], ["8s"]), self.rivers())
+        self.assertIsNotNone(self.app._request)
+
+    def test_a_board_that_does_not_match_is_shown_as_it_is(self) -> None:
+        self.feed(self.early[0], self.first)
+        self.feed(elapsed=5)
+
+        self.assertEqual((["9s"], ["8s"]), self.rivers())
+        self.assertIsNotNone(self.app._request)
+        self.assertEqual(["── 東1局 0本場 ──", "P2 打 9s"], self.log()[-2:])
+
+    def test_a_round_that_ends_first_keeps_its_own_log(self) -> None:
+        self.feed(*self.early, RoundCompleted("東1局 終了", 9, result()))
+        self.feed(elapsed=5)
+        self.assertEqual(
+            [f"── {result().title} ──", "P2 打 9s", "P3 打 8s", "東1局 終了"],
+            self.log()[-4:],
+        )
+        self.now += 1
+        self.root.press("<Return>")
+        self.feed(self.request(2, round_label="東2局 0本場"), elapsed=5)
+        self.assertEqual("── 東2局 0本場 ──", self.log()[-1])
 
 
 class ResultTest(ApplicationCase):
@@ -481,6 +556,45 @@ class LifecycleTest(ApplicationCase):
         )
         self.assertTrue(self.bridge.closed)
         self.assertTrue(self.app._menu_visible)
+
+    def test_an_unexpected_error_ends_the_match_but_not_the_screen(self) -> None:
+        self.start()
+        scheduled = self.root.scheduled
+        with (
+            patch.object(self.renderer, "render_board", side_effect=ValueError("boom")),
+            patch("lisjong_play.gui.traceback.print_exc") as trace,
+        ):
+            self.feed(self.request(1))
+
+        trace.assert_called_once()
+        self.assertEqual(
+            "ValueError: boom", self.messagebox.showerror.call_args.args[1]
+        )
+        self.assertTrue(self.bridge.closed)
+        self.assertTrue(self.app._menu_visible)
+        self.assertEqual(scheduled + 1, self.root.scheduled)
+
+        self.start()
+        self.feed(self.request(1))
+        self.assertEqual(2, len(self.bridges))
+        self.assertIsNotNone(self.app._request)
+
+    def test_an_interrupt_is_not_swallowed(self) -> None:
+        self.start()
+        with (
+            patch.object(self.renderer, "render_board", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self.feed(self.request(1))
+        self.messagebox.showerror.assert_not_called()
+
+    def test_closing_the_window_stops_the_polling(self) -> None:
+        self.start()
+        self.messagebox.showerror.side_effect = lambda *_a, **_k: self.app._close()
+        scheduled = self.root.scheduled
+        self.feed(SessionFailed("RuntimeError: boom"))
+        self.assertTrue(self.root.destroyed)
+        self.assertEqual(scheduled, self.root.scheduled)
 
     def test_leaving_needs_confirmation(self) -> None:
         self.start()

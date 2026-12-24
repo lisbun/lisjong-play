@@ -295,6 +295,16 @@ class MeldTest(unittest.TestCase):
         self.assertEqual(2, len(sideways))
         self.assertEqual(1, len({item.x for item in sideways}))
 
+    def test_the_tile_added_to_a_kan_lies_beyond_the_called_one(self) -> None:
+        """加えた牌が分からなければ、赤牌は元のポンの側に置く。"""
+        for added, expected in (("5mr", "5mr"), ("5m", "5m"), (None, "5m")):
+            meld = GuiMeldView("加槓", ("5m", "5m", "5m", "5mr"), "P2", "5m", added)
+            with self.subTest(added=added):
+                shown = self.shown(meld)
+                top = min(shown, key=lambda item: item.y)
+                self.assertEqual((expected, 1), (top.label, top.quarter_turns))
+                self.assertCountEqual(meld.tiles, [item.label for item in shown])
+
     def test_an_impossible_source_fails_closed(self) -> None:
         for source in ("P1", "P9"):
             with self.subTest(source=source), self.assertRaises(SceneError):

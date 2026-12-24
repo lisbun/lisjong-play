@@ -2,6 +2,7 @@
 
 import unittest
 
+from lisjong_play.gui_model import GuiMeldView
 from lisjong_play.gui_playback import (
     DEFAULT_SPEED,
     PLAYBACK_SPEEDS,
@@ -99,8 +100,46 @@ class TablePlaybackTest(unittest.TestCase):
         assert step.board is not None
         self.assertEqual("right", step.board.active_position)
 
+    def test_a_round_opens_before_its_first_discards(self) -> None:
+        playback = TablePlayback()
+        actual = board({"right": {"river": (river_tile("9s", latest=True),)}})
+
+        opening = playback.open_round(actual, (DISCARD,))
+        shown = playback.progress(DISCARD).board
+
+        assert opening is not None and opening.board is not None
+        self.assertEqual([()] * 4, [seat.river for seat in opening.board.seats])
+        self.assertGreater(opening.hold, 0)
+        assert shown is not None
+        self.assertEqual(actual.seats, shown.seats)
+
+    def test_a_round_that_cannot_be_opened_changes_nothing(self) -> None:
+        playback = TablePlayback()
+        self.assertIsNone(playback.open_round(board(), (DISCARD,)))
+        self.assertIsNone(playback.board)
+
+    def test_the_added_tile_stays_known_on_later_snapshots(self) -> None:
+        playback = TablePlayback()
+        red_pon = GuiMeldView("ポン", ("5m", "5m", "5mr"), "P1", "5m")
+        kakan = GuiMeldView("加槓", ("5m", "5m", "5m", "5mr"), "P1", "5m")
+        playback.snapshot(
+            board({"bottom": {"river": (river_tile("5m", latest=True),)}}),
+            own_decision=False,
+        )
+        playback.progress(GuiProgress("call", "P2", meld=red_pon))
+        actual = board({"right": {"melds": (kakan,)}})
+
+        for step in (
+            playback.progress(GuiProgress("kan_confirmed", "P2", meld=kakan)),
+            playback.snapshot(actual, own_decision=False),
+            playback.snapshot(actual, own_decision=True),
+        ):
+            assert step.board is not None
+            right = next(seat for seat in step.board.seats if seat.name == "P2")
+            self.assertEqual(["5m"], [meld.added_tile for meld in right.melds])
+
     def test_events_before_the_first_snapshot_wait_for_it(self) -> None:
-        """局の最初の盤面が届く前の宣言も、見出しと間を失わない。"""
+        """最初の盤面から卓を戻せないときも、見出しと間を失わない。"""
         playback = TablePlayback()
         riichi = GuiProgress("riichi_declared", "P3", tile="9s", announcement="リーチ")
 

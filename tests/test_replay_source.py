@@ -9,11 +9,14 @@ from lisjong.policy_contract import (
     AnkanAction,
     ChiAction,
     DaiminkanAction,
+    DecisionTrace,
     DiscardAction,
     KakanAction,
     KyuushuKyuuhaiAction,
+    MeldKind,
     PassAction,
     PonAction,
+    PublicMeld,
     RiichiAction,
     RonAction,
     Seat,
@@ -292,6 +295,63 @@ class ReplayTimelineProjectionTest(unittest.TestCase):
         self.assertEqual(("2p", "2p", "2p"), meld.tiles)
         self.assertEqual("P4", meld.from_seat)
         self.assertEqual("2p", meld.called_tile)
+
+    def test_the_tile_added_to_a_kan_comes_from_the_recorded_choice(self) -> None:
+        five = tile(TileCategory.MANZU, 5)
+        red = tile(TileCategory.MANZU, 5, is_red=True)
+        kakan = PublicMeld(
+            kind=MeldKind.KAKAN,
+            tiles=(five, five, five, red),
+            from_seat=Seat.SEAT_3,
+            called_tile=five,
+        )
+        record = _stub_record(fixtures.inspection().round_results)
+        steps = list(record.inspection.step_observations)
+
+        def change(step: int, **changes) -> None:
+            (decision,) = steps[step].seat_decisions
+            steps[step] = replace(
+                steps[step], seat_decisions=(replace(decision, **changes),)
+            )
+
+        def choose(step: int, added) -> None:
+            (decision,) = steps[step].seat_decisions
+            chosen = KakanAction(
+                actor=decision.seat,
+                added_tile=added,
+                from_seat=Seat.SEAT_3,
+                called_tile=five,
+            )
+            change(
+                step,
+                decision_trace=DecisionTrace(
+                    legal_actions=(chosen,), selected_action=chosen
+                ),
+            )
+
+        # 前の局の選択は次の局へ持ち越さず、同じ局の選択だけを使う。
+        choose(1, red)
+        choose(2, five)
+        for step, seat in ((2, Seat.SEAT_1), (3, Seat.SEAT_2)):
+            (decision,) = steps[step].seat_decisions
+            players = list(decision.policy_input.players)
+            players[seat.value] = replace(players[seat.value], melds=(kakan,))
+            change(
+                step,
+                policy_input=replace(decision.policy_input, players=tuple(players)),
+            )
+        record.inspection.step_observations = tuple(steps)
+
+        added = [
+            [
+                meld.added_tile
+                for seat in frame.board.seats
+                for meld in seat.melds
+                if meld.type_label == "加槓"
+            ]
+            for frame in build_timeline(record).frames
+        ]
+        self.assertEqual([[], [], [None], ["5m"]], added)
 
     def test_round_result_uses_recorded_typed_round_facts(self) -> None:
         first = self.timeline.rounds[0].result_text

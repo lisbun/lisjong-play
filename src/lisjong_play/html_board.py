@@ -20,7 +20,11 @@ import json
 from collections.abc import Iterable
 from typing import Any
 
-from lisjong_play.gui_model import RIICHI_ESTABLISHED_LABEL, GuiBoardView
+from lisjong_play.gui_model import (
+    KAKAN_LABEL,
+    RIICHI_ESTABLISHED_LABEL,
+    GuiBoardView,
+)
 from lisjong_play.table_scene import TABLE_PROPORTIONS
 from lisjong_play.tile_images import tile_asset_traversable
 
@@ -317,7 +321,7 @@ function createBoardRenderer(tileSource, riverRowSize) {
   }
 
   // 副露1組。鳴いた牌を横に倒し、その位置で誰から鳴いたかを示す(左端=上家、
-  // 中=対面、右端=下家)。加槓の4枚目は横の牌へ重ね、暗槓は両端を伏せる。
+  // 中=対面、右端=下家)。加槓で加えた牌は横の牌へ重ね、暗槓は両端を伏せる。
   function meldCells(meld, seat, seats) {
     let labels = meld.tiles.slice();
     if (meld.from_seat === null || meld.called_tile === null) {
@@ -329,7 +333,12 @@ function createBoardRenderer(tileSource, riverRowSize) {
       };
     }
     labels.splice(labels.indexOf(meld.called_tile), 1);
-    const added = meld.type_label === "加槓" ? labels.pop() : null;
+    let added = null;
+    if (meld.type_label === P.kakan) {
+      // どの牌を加えたか分からないときは、赤牌を元のポンの側へ置く。
+      added = meld.added_tile === null ? labels[0] : meld.added_tile;
+      labels.splice(labels.indexOf(added), 1);
+    }
     const source = seats.find((other) => other.name === meld.from_seat);
     const relative = source === undefined ? 0
       : (POSITIONS.indexOf(source.position)
@@ -535,6 +544,10 @@ for _name, _key in (
 BOARD_SCRIPT = BOARD_SCRIPT.replace(
     "__PROPORTIONS__",
     script_safe_json(
-        {**TABLE_PROPORTIONS, "riichiEstablished": RIICHI_ESTABLISHED_LABEL}
+        {
+            **TABLE_PROPORTIONS,
+            "riichiEstablished": RIICHI_ESTABLISHED_LABEL,
+            "kakan": KAKAN_LABEL,
+        }
     ),
 )

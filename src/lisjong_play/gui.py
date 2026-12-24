@@ -11,6 +11,7 @@ import argparse
 import random
 import threading
 import time
+import traceback
 from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
@@ -30,7 +31,6 @@ from lisjong_play.gui_bridge import (
     SessionFinished,
     run_gui_worker,
 )
-from lisjong_play.gui_model import GuiBoardView
 from lisjong_play.gui_playback import (
     DEFAULT_SPEED,
     PLAYBACK_SPEEDS,
@@ -178,8 +178,8 @@ class _TkGuiApplication:
         self._match_result: GuiMatchResultView | None = None
         self._menu_visible = False
         self._help_visible = False
-        self._logged_round = ""
-        self._early_lines: list[str] = []
+        self._opening: list[ProgressDelivered] = []
+        self._closed = False
         self._session_seed = seed
 
         self._font_family = apply_theme(root, ttk)
@@ -409,8 +409,15 @@ class _TkGuiApplication:
         self._viewing_table = False
         self._skipping = False
         self._resume_at = 0.0
-        self._logged_round = ""
-        self._early_lines.clear()
+        self._opening.clear()
+
+    def _abort_session(self, message: str) -> None:
+        """対局を続けられないときに、理由を示して開始画面へ戻す。"""
+        self._shell.log.append(f"ERROR: {message}", separator=True)
+        self._end_session()
+        self._messagebox.showerror("対局エラー", message, parent=self._root)
+        if not self._closed:
+            self._show_menu()
 
     def _leave_session(self) -> None:
         if self._bridge is None:
@@ -425,6 +432,7 @@ class _TkGuiApplication:
         self._show_menu()
 
     def _close(self) -> None:
+        self._closed = True
         if self._bridge is not None:
             self._bridge.close()
         self._root.destroy()
@@ -432,12 +440,23 @@ class _TkGuiApplication:
     # -- eventの受け取りと演出 ----------------------------------------------
 
     def _poll_events(self) -> None:
-        bridge = self._bridge
-        if bridge is not None:
-            for event in bridge.drain_events():
-                self._receive(event)
-            self._advance()
-        self._root.after(self._POLL_INTERVAL_MS, self._poll_events)
+        """届いたeventを表示へ進める。
+
+        想定外の例外を見過ごすと、選択を待つworkerと画面が両方止まる。対局を
+        終えて理由を示し、画面の更新は続ける。
+        """
+        try:
+            bridge = self._bridge
+            if bridge is not None:
+                for event in bridge.drain_events():
+                    self._receive(event)
+                self._advance()
+        except Exception as error:
+            traceback.print_exc()
+            self._abort_session(f"{type(error).__name__}: {error}")
+        finally:
+            if not self._closed:
+                self._root.after(self._POLL_INTERVAL_MS, self._poll_events)
 
     def _receive(self, event: GuiEvent) -> None:
         """選択の余地がないパスにはすぐ答え、表示だけを順番待ちへ入れる。"""
@@ -465,13 +484,21 @@ class _TkGuiApplication:
 
     def _present(self, event: GuiEvent | _RoundResultReady) -> None:
         if isinstance(event, ProgressDelivered):
-            self._log_progress(event.text)
+            if self._playback.board is None:
+                # 局の最初の盤面が届くまでは見せる卓がない。届いてから順に見せる。
+                self._opening.append(event)
+                return
+            self._log_progress(event)
             self._show_step(self._playback.progress(event.progress))
             return
         if isinstance(event, DecisionRequested):
             self._present_decision(event)
             return
         if isinstance(event, RoundCompleted):
+            if self._playback.board is None:
+                self._log_round(event.result.title)
+                for early in self._take_opening():
+                    self._log_progress(early)
             self._show_step(self._playback.round_end(event.result))
             self._queue.appendleft(_RoundResultReady(event))
             return
@@ -495,10 +522,7 @@ class _TkGuiApplication:
             self._leave_button.configure(state="disabled")
             return
         if isinstance(event, SessionFailed):
-            self._shell.log.append(f"ERROR: {event.message}", separator=True)
-            self._end_session()
-            self._messagebox.showerror("対局エラー", event.message, parent=self._root)
-            self._show_menu()
+            self._abort_session(event.message)
             return
         raise AssertionError(f"unknown GUI event: {type(event).__name__}")
 
@@ -510,7 +534,18 @@ class _TkGuiApplication:
         self._hold(step.hold)
 
     def _present_decision(self, event: DecisionRequested) -> None:
-        self._log_round(event.board)
+        if self._playback.board is None:
+            self._log_round(event.board.round_label)
+            opening = self._take_opening()
+            facts = [early.progress for early in opening]
+            step = self._playback.open_round(event.board, facts) if facts else None
+            if step is not None:
+                self._queue.extendleft(reversed((*opening, event)))
+                self._show_step(step)
+                return
+            for early in opening:
+                self._log_progress(early)
+                self._playback.progress(early.progress)
         if forced_pass(event.actions) is not None:
             # 答えは受け取った時点で返してある。正規の盤面だけを反映する。
             self._show_step(self._playback.snapshot(event.board, own_decision=False))
@@ -531,22 +566,15 @@ class _TkGuiApplication:
             options=SceneOptions(prompt=_PROMPTS.get(event.board.decision_label, "")),
         )
 
-    def _log_progress(self, text: str) -> None:
-        """局の見出しは最初の盤面で分かるため、それより前の出来事は後ろへ回す。"""
-        line = text.removeprefix("進行: ")
-        if self._logged_round:
-            self._shell.log.append(line)
-        else:
-            self._early_lines.append(line)
+    def _take_opening(self) -> list[ProgressDelivered]:
+        opening, self._opening = self._opening, []
+        return opening
 
-    def _log_round(self, board: GuiBoardView) -> None:
-        if self._logged_round:
-            return
-        self._logged_round = board.round_label
-        self._shell.log.append(f"── {board.round_label} ──", separator=True)
-        for line in self._early_lines:
-            self._shell.log.append(line)
-        self._early_lines.clear()
+    def _log_progress(self, event: ProgressDelivered) -> None:
+        self._shell.log.append(event.text.removeprefix("進行: "))
+
+    def _log_round(self, label: str) -> None:
+        self._shell.log.append(f"── {label} ──", separator=True)
 
     # -- 入力 ---------------------------------------------------------------
 
@@ -673,7 +701,6 @@ class _TkGuiApplication:
         self._round_result = None
         self._viewing_table = False
         self._playback.reset()
-        self._logged_round = ""
         self._resume_at = 0.0
         self._refresh_overlay()
         if finished.confirmation_id is not None:

@@ -67,7 +67,7 @@ Playing a turn:
 
 - **Discard** by clicking a tile in the hand. The drawn tile is set apart on the right, and clicking it is tsumogiri. Tiles that cannot be discarded are darkened.
 - **Call, riichi, win, kan, abortive draw, and Pass** appear as buttons above the hand, with the tiles each choice would use. Riichi keeps the engine's two stages: declare first, then choose the discard.
-- AI discards, calls, and riichi declarations are shown one at a time. The pace is 即時 / 速い / 標準 / ゆっくり; Space or a click on the table skips to your next choice.
+- AI discards, calls, and riichi declarations are shown one at a time, including those before your first turn of a round. The pace is 即時 / 速い / 標準 / ゆっくり; Space or a click on the table skips to your next choice.
 - After a round, the result shows the winning hand, yaku, payment, dora indicators, and each seat's score change. **卓を見る** hides it to look at the final table. The final ranking follows the last round.
 
 Keyboard:
@@ -280,7 +280,7 @@ The PNGs contain only the drawing on a tile, and Tk can neither rotate nor smoot
 On the table:
 
 - a gray tile is a tsumogiri, a sideways tile is the riichi declaration, a faint tile was called by another seat, and an outlined tile is the latest discard. Replay and RiichiLab data do not mark the riichi declaration tile, so it stays upright there
-- in a meld, the sideways tile shows who it was called from: left end for the previous seat, middle for the opposite seat, right end for the next seat
+- in a meld, the sideways tile shows who it was called from: left end for the previous seat, middle for the opposite seat, right end for the next seat. The tile added to a pon (加槓) lies on top of it. The RiichiLab tables do not track which tile was added, so a red five stays with the pon there
 - a riichi stick lies in front of a riichi seat, faint until the declaration is accepted
 - a dot above a hand tile marks dora and red fives
 

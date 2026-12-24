@@ -17,9 +17,11 @@ from dataclasses import dataclass, replace
 
 from lisjong_play.gui_model import GuiActionView, GuiBoardView
 from lisjong_play.gui_progress import (
+    AddedTileTracker,
     GuiProgress,
     GuiProgressError,
     apply_gui_progress,
+    build_opening_board,
     seat_position,
 )
 from lisjong_play.gui_result import GuiRoundResultView
@@ -46,6 +48,7 @@ _HOLDS = {
     "dora": 0.6,
 }
 _OWN_HOLD = 0.5
+_OPENING_HOLD = 1.0
 _WIN_HOLD = 2.6
 _DRAW_HOLD = 1.2
 
@@ -97,6 +100,7 @@ class TablePlayback:
         self._deferred_hold = 0.0
         self._pending_seats: list[tuple[str, str]] = []
         self._interim = False
+        self._added_tiles = AddedTileTracker()
 
     def reset(self) -> None:
         """局が替わったので、前の局の卓へは何も反映しない。"""
@@ -104,14 +108,30 @@ class TablePlayback:
         self._interim = False
         self._pending_seats = []
         self._deferred_hold = 0.0
+        self._added_tiles.clear()
+
+    def open_round(
+        self, board: GuiBoardView, facts: Sequence[GuiProgress]
+    ) -> PlaybackStep | None:
+        """最初の正規盤面より前に起きた`facts`を、配牌直後の卓から見せ始める。
+
+        その卓を確かに作れないときはNoneを返し、何も変えない。
+        """
+        opening = build_opening_board(board, facts)
+        if opening is None:
+            return None
+        self.board = opening
+        self._interim = True
+        return PlaybackStep(opening, (), _OPENING_HOLD)
 
     def progress(self, progress: GuiProgress) -> PlaybackStep:
         """engineが届けた出来事を1件反映する。
 
-        局の最初の正規盤面がまだ届いていなければ、見出しと間を次の盤面へ
-        持ち越す。反映できない場合も推測で補わず、同じく次の盤面を待つ。
+        見せている盤面がないか、出来事を反映できないときは推測で補わず、見出し
+        と間を次の盤面へ持ち越す。
         """
         hold = _HOLDS[progress.kind]
+        self._added_tiles.observe(progress)
         board = self.board
         if board is not None and self._interim:
             try:
@@ -123,7 +143,9 @@ class TablePlayback:
                 if position == updated.hand_position:
                     # 自分の操作は結果を知っているので、長く待たせない。
                     hold = min(hold, _OWN_HOLD)
-                self.board = replace(updated, active_position=position)
+                self.board = self._added_tiles.annotate(
+                    replace(updated, active_position=position)
+                )
                 announcements = (
                     (Announcement(position, progress.announcement),)
                     if progress.announcement
@@ -162,7 +184,7 @@ class TablePlayback:
                     board.active_position,
                 )
             board = replace(board, active_position=active)
-        self.board = board
+        self.board = board = self._added_tiles.annotate(board)
         return PlaybackStep(board, carried, hold)
 
     def round_end(self, result: GuiRoundResultView) -> PlaybackStep:
