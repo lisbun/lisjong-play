@@ -440,20 +440,8 @@ class _TkGuiApplication:
     # -- eventの受け取りと演出 ----------------------------------------------
 
     def _poll_events(self) -> None:
-        """届いたeventを表示へ進める。
-
-        想定外の例外を見過ごすと、選択を待つworkerと画面が両方止まる。対局を
-        終えて理由を示し、画面の更新は続ける。
-        """
         try:
-            bridge = self._bridge
-            if bridge is not None:
-                for event in bridge.drain_events():
-                    self._receive(event)
-                self._advance()
-        except Exception as error:
-            traceback.print_exc()
-            self._abort_session(f"{type(error).__name__}: {error}")
+            self._advance()
         finally:
             if not self._closed:
                 self._root.after(self._POLL_INTERVAL_MS, self._poll_events)
@@ -467,13 +455,26 @@ class _TkGuiApplication:
                 self._answer(event, automatic)
 
     def _advance(self) -> None:
-        """見せる間が過ぎた分だけ、順番待ちのeventを表示へ進める。"""
-        while (
-            self._queue
-            and self._round_result is None
-            and self._clock() >= self._resume_at
-        ):
-            self._present(self._queue.popleft())
+        """届いたeventを受け取り、見せる間が過ぎた分だけ表示へ進める。
+
+        想定外の例外を見過ごすと、eventを失ったまま選択を待つworkerと画面が両方
+        止まる。対局を終えて理由を示す。
+        """
+        bridge = self._bridge
+        if bridge is None:
+            return
+        try:
+            for event in bridge.drain_events():
+                self._receive(event)
+            while (
+                self._queue
+                and self._round_result is None
+                and self._clock() >= self._resume_at
+            ):
+                self._present(self._queue.popleft())
+        except Exception as error:
+            traceback.print_exc()
+            self._abort_session(f"{type(error).__name__}: {error}")
 
     def _hold(self, units: float) -> None:
         seconds = 0.0 if self._skipping else units * self._seconds_per_discard()

@@ -117,7 +117,7 @@ SeatObservation           -> build_gui_board_view() -> authoritative board
 
 `gui_progress` applies one delivered progress fact to the last shown board so that a discard, call, or riichi is visible when it happens. The interim board is presentation only. The next `SeatObservation` always replaces it, and a fact that does not fit the shown board is left for that snapshot instead of being guessed. Past actions are never inferred by diffing snapshots.
 
-Actions before your first decision of a round arrive before any board to show them on. The GUI holds them until that first `SeatObservation`, takes exactly those delivered facts back off it, and plays them forward from there. If replaying them does not lead back to the same observation, that observation is shown as it is. The opening board does not state the remaining wall, because the facts do not say how many tiles were drawn.
+Actions before your first decision of a round arrive before any board to show them on. The GUI holds them until that first `SeatObservation`, takes exactly those delivered facts back off it, and plays them forward from there. If replaying them does not lead back to the same observation, that observation is shown as it is. The opening board does not state the remaining wall, because the facts do not say how many tiles were drawn. If the round ends before that first observation, those actions appear only in the text record.
 
 A kakan is delivered as four tiles without saying which one was added. The added tile is known only from ordered facts: the earlier pon and the confirmed kan in Human Play and Spectator (`AddedTileTracker`), or the recorded choice in Replay. The RiichiLab tables do not track it, and there a red five is kept with the original pon.
 

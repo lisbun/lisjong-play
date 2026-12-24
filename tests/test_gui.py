@@ -579,6 +579,26 @@ class LifecycleTest(ApplicationCase):
         self.assertEqual(2, len(self.bridges))
         self.assertIsNotNone(self.app._request)
 
+    def test_an_error_while_skipping_ends_the_match_too(self) -> None:
+        """Spaceで進める間に失敗しても、出来事を失ったまま待ち続けない。"""
+        self.start()
+        self.feed(self.request(1, pass_action(0)))
+        self.feed(self.discard("P2", "9s"), self.request(2))
+        with (
+            patch.object(
+                self.app._playback, "snapshot", side_effect=ValueError("boom")
+            ),
+            patch("lisjong_play.gui.traceback.print_exc") as trace,
+        ):
+            self.root.press("<space>")
+
+        trace.assert_called_once()
+        self.assertEqual(
+            "ValueError: boom", self.messagebox.showerror.call_args.args[1]
+        )
+        self.assertTrue(self.bridge.closed)
+        self.assertTrue(self.app._menu_visible)
+
     def test_an_interrupt_is_not_swallowed(self) -> None:
         self.start()
         with (
