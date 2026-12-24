@@ -22,14 +22,15 @@ from typing import Any
 
 from lisjong_arena.riichilab.live_presentation import BoundedRankedPresentationBuffer
 
-from lisjong_play.gui import GuiUnavailableError, load_tk
-from lisjong_play.gui_board import (
-    CENTER_PLACE,
-    GUI_RIVER_LEGEND,
-    TABLE_PLACE,
-    GuiBoardRenderer,
-    build_board_tile_images,
-    configure_board_styles,
+from lisjong_play.gui_board import GuiBoardRenderer
+from lisjong_play.gui_shell import (
+    GuiUnavailableError,
+    TableShell,
+    apply_theme,
+    bind_shortcuts,
+    load_tk,
+    open_root,
+    typing_in_field,
 )
 from lisjong_play.riichilab_source import (
     PROFILE_NAMES,
@@ -38,10 +39,10 @@ from lisjong_play.riichilab_source import (
     resolve_record_path,
     run_riichilab_worker,
 )
+from lisjong_play.table_scene import SceneOptions
 
 _IDLE_MESSAGE = "profileを確認して観戦を開始してください。"
-_HAND_FRAME_TEXT = "lisjong自身の手牌（bound bot seatのplayer-visible手牌のみ）"
-_INFO_VISIBLE_LINES = 8
+_WAITING_MESSAGE = "RiichiLabの対局を待っています…"
 
 # RiichiLab rankedはserver側のresponse time budgetを持つため、viewerは
 # 「表示だけ」を止める。Local Spectatorのpauseはlocal engine実行のgateであり、
@@ -104,7 +105,6 @@ class _TkRiichiLabApplication:
         self._tk = tk
         self._ttk = ttk
         self._messagebox = messagebox
-        self._scrolledtext = scrolledtext
         self._profile_name = profile_name
         self._record_dir = record_dir
         self._buffer: BoundedRankedPresentationBuffer | None = None
@@ -115,17 +115,36 @@ class _TkRiichiLabApplication:
         self._reported_error = False
         self._reported_runtime = False
         self._reported_run = False
-        self._tile_images = build_board_tile_images(tk)
-        # on_select_actionを渡さないため、牌はbuttonにならない。viewerへ
-        # action control(human takeover)を与えないことをrendererの契約で保証する。
-        self._board_renderer = GuiBoardRenderer(ttk, self._tile_images)
 
-        root.title("lisjong-play RiichiLab live viewer")
-        root.geometry("1180x900")
-        root.minsize(920, 720)
+        family = apply_theme(root, ttk)
+        self._shell = TableShell(
+            root, ttk=ttk, scrolledtext=scrolledtext, side_title="状態と結果"
+        )
+        # on_select_actionを渡さないため、牌はclickに反応しない。viewerへ
+        # action control(human takeover)を与えないことをrendererの契約で保証する。
+        self._board_renderer = GuiBoardRenderer(
+            tk, self._shell.table_area, font_family=family
+        )
+        self._board_renderer.canvas.pack(fill="both", expand=True)
+        self._build_setup()
+        self._build_controls()
+        bind_shortcuts(
+            root,
+            {
+                "<space>": self._toggle_pause,
+                "<Right>": self._step_if_paused,
+                "<Key-f>": self._follow_live,
+                "<Key-l>": self._shell.toggle_side,
+                "<F11>": self._shell.toggle_fullscreen,
+                "<Escape>": self._leave_fullscreen,
+            },
+            blocked=lambda: typing_in_field(root),
+        )
         root.protocol("WM_DELETE_WINDOW", self._close)
-        self._configure_style()
-        self._build_layout()
+        self._board_renderer.show_message(_IDLE_MESSAGE)
+        for note in (LIVE_SCOPE_NOTE, PAUSE_SCOPE_NOTE, CLOSE_SCOPE_NOTE):
+            self._append_info(note)
+        self._board_renderer.preload_faces()
         root.after(self._POLL_INTERVAL_MS, self._poll_presentation)
 
     @property
@@ -133,101 +152,60 @@ class _TkRiichiLabApplication:
         """Tk mainloop終了後にjoinするranked worker。"""
         return self._worker
 
-    def _configure_style(self) -> None:
-        style = self._ttk.Style(self._root)
-        configure_board_styles(style)
-        style.configure("Primary.TButton", padding=(12, 8))
-
-    def _build_layout(self) -> None:
-        main = self._ttk.Frame(self._root, padding=8)
-        main.pack(fill="both", expand=True)
-        main.columnconfigure(0, weight=1)
-        main.rowconfigure(1, weight=1)
-
-        setup = self._ttk.Frame(main)
-        setup.grid(row=0, column=0, sticky="ew", pady=(0, 4))
-        self._ttk.Label(setup, text="Profile").pack(side="left")
+    def _build_setup(self) -> None:
+        ttk, bar = self._ttk, self._shell.toolbar
+        ttk.Label(bar, text="profile").pack(side="left", padx=(0, 6))
         self._profile_var = self._tk.StringVar(
             value=self._profile_name if self._profile_name is not None else ""
         )
-        self._profile_box = self._ttk.Combobox(
-            setup,
+        self._profile_box = ttk.Combobox(
+            bar,
             textvariable=self._profile_var,
             values=list(PROFILE_NAMES),
             state="readonly",
             width=18,
         )
-        self._profile_box.pack(side="left", padx=(6, 16))
-        self._ttk.Label(
-            setup,
+        self._profile_box.pack(side="left", padx=(0, 16))
+        ttk.Label(
+            bar,
             text=f"record: {'on' if self._record_dir else 'off'}",
+            style="Muted.TLabel",
         ).pack(side="left", padx=(0, 16))
-        self._start_button = self._ttk.Button(
-            setup,
-            text="観戦開始",
-            style="Primary.TButton",
-            command=self._start_session,
+        self._start_button = ttk.Button(
+            bar, text="観戦開始", style="Primary.TButton", command=self._start_session
         )
         self._start_button.pack(side="left")
-        self._status_var = self._tk.StringVar(value=_IDLE_MESSAGE)
-        self._ttk.Label(setup, textvariable=self._status_var).pack(
-            side="right", padx=(12, 0)
+        ttk.Button(bar, text="記録", command=self._shell.toggle_side, takefocus=0).pack(
+            side="right"
+        )
+        self._status_var = self._tk.StringVar(value="")
+        ttk.Label(bar, textvariable=self._status_var, style="Muted.TLabel").pack(
+            side="right", padx=(12, 12)
         )
 
-        self._table = self._ttk.Frame(main, style="Table.TFrame", padding=4)
-        self._table.grid(row=1, column=0, sticky="nsew", pady=(0, 2))
-        self._seat_frames: dict[str, Any] = {}
-        for position, (relx, rely, anchor, x, y) in TABLE_PLACE.items():
-            frame = self._ttk.Frame(self._table, style="Seat.TFrame", padding=2)
-            frame.place(relx=relx, rely=rely, anchor=anchor, x=x, y=y)
-            self._seat_frames[position] = frame
-        self._center = self._ttk.Frame(self._table, style="Seat.TFrame", padding=4)
-        relx, rely, anchor = CENTER_PLACE
-        self._center.place(relx=relx, rely=rely, anchor=anchor)
-        self._ttk.Label(
-            self._center,
-            text="卓情報は観戦開始後に更新されます",
-            style="Center.TLabel",
-            anchor="center",
-            justify="center",
-        ).pack()
-        self._ttk.Label(
-            self._table,
-            text=GUI_RIVER_LEGEND,
-            style="BoardText.TLabel",
-            font=("TkDefaultFont", 8),
-        ).place(relx=0.0, rely=1.0, anchor="sw")
-
-        self._hand = self._ttk.LabelFrame(main, text=_HAND_FRAME_TEXT, padding=4)
-        self._hand.grid(row=2, column=0, sticky="ew", pady=(4, 2))
-        self._ttk.Label(self._hand, text=LIVE_SCOPE_NOTE).pack()
-
-        controls = self._ttk.Frame(main)
-        controls.grid(row=3, column=0, sticky="ew", pady=2)
-        self._pause_button = self._ttk.Button(
-            controls, text="⏸ 表示のみ一時停止", command=self._toggle_pause
+    def _build_controls(self) -> None:
+        ttk, controls = self._ttk, self._shell.add_controls()
+        self._pause_button = ttk.Button(
+            controls, text="表示のみ一時停止", command=self._toggle_pause, takefocus=0
         )
-        self._pause_button.pack(side="left", padx=3)
-        self._step_button = self._ttk.Button(
-            controls, text="⏭ ステップ", command=self._step
+        self._pause_button.pack(side="left", padx=(0, 6))
+        self._step_button = ttk.Button(
+            controls, text="1手進める", command=self._step, takefocus=0
         )
-        self._step_button.pack(side="left", padx=3)
-        self._follow_button = self._ttk.Button(
-            controls, text="⏩ 最新へ追従", command=self._follow_live
+        self._step_button.pack(side="left", padx=(0, 6))
+        self._follow_button = ttk.Button(
+            controls, text="最新へ追従", command=self._follow_live, takefocus=0
         )
-        self._follow_button.pack(side="left", padx=3)
+        self._follow_button.pack(side="left")
         self._frame_var = self._tk.StringVar(value="")
-        self._ttk.Label(controls, textvariable=self._frame_var).pack(
+        ttk.Label(controls, textvariable=self._frame_var).pack(
             side="left", padx=(16, 0)
         )
-
-        info = self._ttk.LabelFrame(main, text="runtime / 結果", padding=4)
-        info.grid(row=4, column=0, sticky="ew", pady=(2, 0))
-        info.columnconfigure(0, weight=1)
-        self._info = self._scrolledtext.ScrolledText(
-            info, height=_INFO_VISIBLE_LINES, wrap="word", state="disabled"
-        )
-        self._info.grid(row=0, column=0, sticky="ew")
+        ttk.Label(
+            controls,
+            text="Space 停止 / 再開   → 1手   F 最新へ   F11 全画面",
+            style="Muted.TLabel",
+        ).pack(side="right")
         self._set_controls_enabled(False)
 
     def _start_session(self) -> None:
@@ -263,6 +241,8 @@ class _TkRiichiLabApplication:
         self._set_setup_enabled(False)
         self._set_controls_enabled(True)
         self._status_var.set("ranked接続中")
+        self._board_renderer.show_message(_WAITING_MESSAGE)
+        self._board_renderer.canvas.focus_set()
         # daemon threadにしない。GUIを閉じたあともranked完走まで生存させる。
         self._worker = threading.Thread(
             target=run_riichilab_worker,
@@ -292,10 +272,7 @@ class _TkRiichiLabApplication:
         if state.frame is not None:
             self._board_renderer.render_board(
                 state.frame.board,
-                (),
-                seat_frames=self._seat_frames,
-                center=self._center,
-                hand=self._hand,
+                options=SceneOptions(prompt=state.frame.board.decision_label),
             )
         self._frame_var.set(self._frame_text(state))
         if state.failure is not None:
@@ -390,6 +367,14 @@ class _TkRiichiLabApplication:
         self._refresh(controller.state())
         self._refresh_controls()
 
+    def _step_if_paused(self) -> None:
+        controller = self._controller
+        if controller is not None and not controller.following:
+            self._step()
+
+    def _leave_fullscreen(self) -> None:
+        self._shell.leave_fullscreen()
+
     def _follow_live(self) -> None:
         controller = self._controller
         if controller is None:
@@ -404,23 +389,16 @@ class _TkRiichiLabApplication:
             return
         following = controller.following
         self._pause_button.configure(
-            text="⏸ 表示のみ一時停止" if following else "▶ 表示を再開"
+            text="表示のみ一時停止" if following else "表示を再開"
         )
         self._step_button.configure(state="disabled" if following else "normal")
         self._follow_button.configure(state="disabled" if following else "normal")
 
     def _append_info(self, text: str, *, separator: bool = False) -> None:
-        self._info.configure(state="normal")
-        if separator and self._info.index("end-1c") != "1.0":
-            self._info.insert("end", "\n")
-        self._info.insert("end", text.rstrip() + "\n")
-        self._info.see("end")
-        self._info.configure(state="disabled")
+        self._shell.log.append(text, separator=separator)
 
     def _clear_info(self) -> None:
-        self._info.configure(state="normal")
-        self._info.delete("1.0", "end")
-        self._info.configure(state="disabled")
+        self._shell.log.clear()
 
     def _end_session(self) -> None:
         """presentationを終了する。ranked worker自体はjoinで完走を待つ。"""
@@ -461,12 +439,7 @@ def launch_riichilab_gui(*, profile_name: str | None, record_dir: str | None) ->
     closeでprocessを終わらせてranked WebSocketを途中切断しないためである。
     """
     tk, ttk, messagebox, scrolledtext, _ = load_tk()
-    try:
-        root = tk.Tk()
-    except tk.TclError as error:
-        raise GuiUnavailableError(
-            "GUI displayを初期化できません。desktop sessionで実行してください。"
-        ) from error
+    root = open_root(tk, title="lisjong-play RiichiLab観戦")
     application = _TkRiichiLabApplication(
         root,
         tk=tk,

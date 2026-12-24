@@ -61,9 +61,33 @@ python -m lisjong_play.gui --opponent combined --seed 12345
 lisjong-play-gui --opponent yakuhai-call --seed 12345
 ```
 
-The launch screen selects the deterministic seed and opponent. The GUI presents a viewer-relative four-player table with public scores, rivers, melds, riichi state, dora indicators, round metadata, and the Human hand.
+The start screen selects the opponent and the deterministic seed. During the match the window shows the four-player table, and a side panel keeps a scrollable text record of every discard, call, and round result.
 
-Legal discard / tsumogiri choices are selected from the displayed hand. The **操作** panel contains non-discard choices such as calls, win, riichi-stage actions, and Pass. Round results are shown before the next-round confirmation and the final ranking is shown after the hanchan.
+Playing a turn:
+
+- **Discard** by clicking a tile in the hand. The drawn tile is set apart on the right, and clicking it is tsumogiri. Tiles that cannot be discarded are darkened.
+- **Call, riichi, win, kan, abortive draw, and Pass** appear as buttons above the hand, with the tiles each choice would use. Riichi keeps the engine's two stages: declare first, then choose the discard.
+- AI discards, calls, and riichi declarations are shown one at a time. The pace is 即時 / 速い / 標準 / ゆっくり; Space or a click on the table skips to your next choice.
+- After a round, the result shows the winning hand, yaku, payment, dora indicators, and each seat's score change. **卓を見る** hides it to look at the final table. The final ranking follows the last round.
+
+Keyboard:
+
+| Key | Action |
+| --- | --- |
+| ← → / Enter | choose a tile or button / confirm it, or go on from a result |
+| 1–9, P | press the numbered button, Pass |
+| Space | skip the AI turns being shown |
+| L / F11 / F1 | side panel / full screen / help |
+
+Options on the toolbar:
+
+- **鳴きなし** answers Pass to chi, pon, and daiminkan offers. It is off by default.
+- **立直後は自動ツモ切り** discards the drawn tile when that is the only legal action. It is on by default.
+- **2回クリックで打牌** requires a second click on the same tile. It is off by default.
+
+A reaction whose only legal action is Pass is answered automatically. The options never decline a ron or tsumo: whenever a win is legal, the GUI waits for you.
+
+Putting the pointer on a tile highlights the visible tiles of the same kind, and putting it on the center shows the score differences from your seat. The GUI does not show shanten, waits, or danger.
 
 The engine runs on a worker thread; Tk widgets are touched only by the main thread. Closing the window releases pending Human-decision or round-confirmation waits.
 
@@ -81,7 +105,9 @@ lisjong-play-replay path\to\record-bundle
 
 Without a path, the viewer opens a directory chooser. Records are loaded only through Arena's supported strict loader. Unsupported schema versions and corrupt / truncated / tampered bundles fail closed; opening a record never modifies it.
 
-Navigation is over **recorded seat decisions** and includes first/previous/next, previous/next round, play/pause, and 0.5x/1x/2x/4x pacing. Speed changes presentation delay only.
+Navigation is over **recorded seat decisions** and includes first/previous/next, previous/next round, play/pause, and 0.5x/1x/2x/4x pacing. Speed changes presentation delay only. A slider jumps to any recorded decision, and ← / →, PageUp / PageDown, Home, and Space do the same as the buttons.
+
+By default the deciding seat of each frame sits at the bottom with its hand enlarged. **手前に置く席** (or the V key) keeps P1, P2, P3, or P4 at the bottom instead. The recorded hand then stays, face up, at the seat that owns it.
 
 Live Human Play, Replay Viewer, and Spectator GUI share the same `GuiBoardRenderer`, board layout, and tile-image infrastructure.
 
@@ -109,7 +135,7 @@ python -m lisjong_play.replay_html path\to\record-bundle -o replay.html
 lisjong-play-replay-html path\to\record-bundle
 ```
 
-Without `-o`, the file is written to `<record directory name>.html` in the current directory. An existing file is not replaced unless `--overwrite` is given. The page has the same navigation as the Tk viewer (plus a position slider and ←/→, PageUp/PageDown, Home, Space shortcuts) and shows exactly the facts the Tk viewer shows; a record the strict loader rejects produces no file.
+Without `-o`, the file is written to `<record directory name>.html` in the current directory. An existing file is not replaced unless `--overwrite` is given. The page has the same navigation, shortcuts, and seat selection as the Tk viewer and shows exactly the facts the Tk viewer shows; a record the strict loader rejects produces no file.
 
 ## Spectator GUI
 
@@ -123,7 +149,7 @@ lisjong-play-spectator --policy yakuhai-call --seed 12345
 
 This is a separate entry point from Human Play and Replay; the existing `lisjong-play`, `lisjong-play-gui`, and `lisjong-play-replay` commands are unchanged.
 
-All four seats use the same selected first-party Policy through the existing `lisjong-arena` bridge, and each seat receives its own fresh Policy instance. There is no human selector and no human action panel: the shared board renderer is constructed without a selection callback, so tiles are displayed rather than clickable.
+All four seats use the same selected first-party Policy through the existing `lisjong-arena` bridge, and each seat receives its own fresh Policy instance. There is no human selector and no human action panel: the shared board renderer is constructed without a selection callback, so tiles are displayed rather than clickable. Space pauses and resumes, and → steps while paused.
 
 ### Presentation boundary
 
@@ -132,7 +158,7 @@ One spectator presentation boundary is **one selector decision presentation boun
 Playback controls act on that boundary only:
 
 - **一時停止 / 再開** stops and restarts progress to the next boundary. Engine state is never mutated from the Tk thread.
-- **ステップ** is enabled only while paused and releases exactly one boundary.
+- **1手進める** is enabled only while paused and releases exactly one boundary.
 - **速度** (0.5x / 1x / 2x / 4x) changes the delay between boundaries and nothing else. It is never passed to a Policy, and a given seed with the same deterministic Policy composition produces the same match result at any speed.
 
 The engine and Policies run on a worker thread; Tk widgets are touched only by the main thread. Closing the window releases a worker that is paused or waiting at a boundary.
@@ -190,8 +216,10 @@ The viewer consumes Arena's supported live presentation seam and never parses ra
 **Pause stops the display only.** RiichiLab ranked has a server response deadline, so the viewer never gates execution:
 
 - **表示のみ一時停止** freezes the display cursor. The ranked game, the Policy, and the WebSocket keep running, and frames keep being received while paused.
-- **ステップ** is enabled only while paused and advances exactly one already-received frame. Nothing is sent to the worker.
+- **1手進める** is enabled only while paused and advances exactly one already-received frame. Nothing is sent to the worker.
 - **最新へ追従** jumps back to the newest received frame and resumes following.
+
+The keys are Space (pause / resume), → (step while paused), and F (follow).
 
 This is deliberately different from the Spectator GUI, whose pause *is* a local engine gate.
 
@@ -215,7 +243,7 @@ lisjong-play-riichilab-html `
 
 The command starts exactly one ranked hanchan and serves the viewer at `http://127.0.0.1:<port>/` (default port 8765; `--port 0` picks a free port). The page has no control that starts a game: the ranked run is started only by this command. The server binds to `127.0.0.1` only and has no option to listen on another interface; requests with a foreign `Host`, and control requests that are not same-origin JSON, are rejected.
 
-The page reuses the Tk viewer's live source and the static HTML Replay's board drawing, so it shows the same facts with the same controls: **表示のみ一時停止**, **ステップ**, and **最新へ追従** move the display cursor only and never reach the ranked worker. The page polls the local server; while no browser is open, Arena's bounded buffer coalesces older snapshots and the viewer reports them as not displayed, without affecting the ranked run.
+The page reuses the Tk viewer's live source and the static HTML Replay's board drawing, so it shows the same facts with the same controls: **表示のみ一時停止**, **1手進める**, and **最新へ追従** move the display cursor only and never reach the ranked worker. The page polls the local server; while no browser is open, Arena's bounded buffer coalesces older snapshots and the viewer reports them as not displayed, without affecting the ranked run.
 
 **Closing the tab or pressing Ctrl+C does not abort the game.** Ctrl+C stops the local server and detaches the presentation; the process then waits until the ranked hanchan finishes under Arena's lifecycle. After the game ends the server keeps serving the final result until Ctrl+C.
 
@@ -247,9 +275,18 @@ GUI tile images are vendored PNGs from [FluffyStuff/riichi-mahjong-tiles](https:
 
 See `src/lisjong_play/assets/tiles/THIRD_PARTY_NOTICE.md` for the exact source revision and license provenance. That provenance applies to the image assets only; this repository remains MIT-licensed.
 
-The shared renderer uses a `BoardTileImages` bundle with separate registries for the Human hand, board-side meld / dora tiles, river tiles, and desaturated tsumogiri river tiles. The Human hand is largest because it is the click target; melds and dora indicators are smaller; river tiles are smallest so six tiles per row remain compact. Tsumogiri is shown by graying the tile face rather than by a text marker, while the CLI keeps its `*` marker.
+The PNGs contain only the drawing on a tile, and Tk can neither rotate nor smoothly shrink an image. `lisjong_play.tile_art` therefore composes each needed tile image with the standard library: it scales the drawing, adds the tile body and its thickness, and turns it to face its seat. No image library is required.
 
-The four seats are positioned around the measured center block rather than in stretched grid cells. Each seat keeps its name, score, and exposed melds on the outer side and faces its river toward the center; rivers grow away from the center so they do not cover round information or the Human hand. Live Human Play, Replay Viewer, Spectator GUI, and the RiichiLab live viewer share this layout and tile-image infrastructure. The static HTML Replay and the browser RiichiLab live viewer share one HTML board drawing (`lisjong_play.html_board`) that follows the same layout.
+On the table:
+
+- a gray tile is a tsumogiri, a sideways tile is the riichi declaration, a faint tile was called by another seat, and an outlined tile is the latest discard. Replay and RiichiLab data do not mark the riichi declaration tile, so it stays upright there
+- in a meld, the sideways tile shows who it was called from: left end for the previous seat, middle for the opposite seat, right end for the next seat
+- a riichi stick lies in front of a riichi seat, faint until the declaration is accepted
+- a dot above a hand tile marks dora and red fives
+
+The CLI keeps its `*` marker for tsumogiri.
+
+The table is laid out once, in `lisjong_play.table_scene`, and scales with the window. Live Human Play, Replay Viewer, Spectator GUI, and the RiichiLab live viewer all draw that layout. The static HTML Replay and the browser RiichiLab live viewer share one HTML board drawing (`lisjong_play.html_board`) with the same proportions.
 
 The table composition is informed by [MJX's observation visualizer](https://github.com/mjx-project/mjx/tree/master/mjx/visualizer), but no MJX code, font, or artwork is copied or bundled.
 

@@ -58,7 +58,7 @@ from lisjong_arena.riichilab.live_presentation import (
     ContinuousRankedPresentationFeed,
 )
 
-from lisjong_play.gui_board import GUI_RIVER_LEGEND, RIVER_ROW_SIZE
+from lisjong_play.gui_board import GUI_RIVER_LEGEND
 from lisjong_play.html_board import (
     BOARD_CSS,
     BOARD_MARKUP,
@@ -79,6 +79,7 @@ from lisjong_play.riichilab_source import (
     run_riichilab_continuous_worker,
     run_riichilab_worker,
 )
+from lisjong_play.table_scene import RIVER_ROW_SIZE
 from lisjong_play.tile_images import (
     TILE_ASSET_FILENAMES,
     TileImageAssetError,
@@ -923,16 +924,16 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
   </header>
   __BOARD__
   <nav class="controls">
-    <button type="button" id="pause">⏸ 表示のみ一時停止</button>
-    <button type="button" id="step" disabled>⏭ ステップ</button>
-    <button type="button" id="follow" disabled>⏩ 最新へ追従</button>
+    <button type="button" id="pause">表示のみ一時停止</button>
+    <button type="button" id="step" disabled>1手進める</button>
+    <button type="button" id="follow" disabled>最新へ追従</button>
     <span id="frame" class="frame"></span>
   </nav>
-  <div id="legend" class="legend"></div>
-  <section class="info-box">
+  <div id="legend" class="notes legend"></div>
+  <aside class="info-box">
     <div class="caption">runtime / 結果</div>
     <pre id="info"></pre>
-  </section>
+  </aside>
 </main>
 <script type="application/json" id="viewer-config">__CONFIG__</script>
 <script>__SCRIPT__</script>
@@ -941,8 +942,8 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
 """
 
 _CSS = """
+:root { --viewer-chrome: 190px; }
 .controls .frame { margin-left: 12px; font-size: 13px; }
-.center .waiting { font-size: 14px; }
 """
 
 _SCRIPT = """
@@ -970,7 +971,7 @@ _SCRIPT = """
     byId("frame").textContent = state.frame_text;
     byId("info").textContent = state.info_text;
     byId("pause").textContent =
-      following ? "⏸ 表示のみ一時停止" : "▶ 表示を再開";
+      following ? "表示のみ一時停止" : "表示を再開";
     byId("step").disabled = !state.can_step;
     byId("follow").disabled = following;
   }
@@ -1013,8 +1014,7 @@ _SCRIPT = """
     "click", () => control(following ? "pause" : "follow"));
   byId("step").addEventListener("click", () => control("step"));
   byId("follow").addEventListener("click", () => control("follow"));
-  byId("center").append(
-    board.el("div", "waiting", "卓情報は最初のdecision受信後に更新されます"));
+  board.showMessage("卓情報は最初のdecision受信後に更新されます");
   poll();
 })();
 """

@@ -23,6 +23,13 @@ from lisjong_play.gui_model import (
     build_gui_action_views,
     build_gui_board_view,
 )
+from lisjong_play.gui_progress import GuiProgress, build_gui_progress
+from lisjong_play.gui_result import (
+    GuiMatchResultView,
+    GuiRoundResultView,
+    build_gui_match_result,
+    build_gui_round_result,
+)
 from lisjong_play.renderer import (
     UnsupportedDeliveryItemError,
     render_match_completion,
@@ -50,17 +57,20 @@ class DecisionRequested:
 @dataclass(frozen=True)
 class ProgressDelivered:
     text: str
+    progress: GuiProgress
 
 
 @dataclass(frozen=True)
 class RoundCompleted:
     text: str
     confirmation_id: int | None
+    result: GuiRoundResultView
 
 
 @dataclass(frozen=True)
 class MatchCompleted:
     text: str
+    result: GuiMatchResultView
 
 
 @dataclass(frozen=True)
@@ -193,13 +203,21 @@ class GuiSessionBridge:
             with self._lock:
                 self._require_open()
             if isinstance(item, RoundProgressFact):
-                self._events.put(ProgressDelivered(render_progress_fact(item)))
+                self._events.put(
+                    ProgressDelivered(
+                        render_progress_fact(item), build_gui_progress(item)
+                    )
+                )
                 continue
             if isinstance(item, RoundCompletionFact):
                 self._deliver_round_completion(item)
                 continue
             if isinstance(item, MatchCompletionFact):
-                self._events.put(MatchCompleted(render_match_completion(item)))
+                self._events.put(
+                    MatchCompleted(
+                        render_match_completion(item), build_gui_match_result(item)
+                    )
+                )
                 continue
             raise UnsupportedDeliveryItemError(
                 f"unsupported delivery item: {type(item).__name__}"
@@ -207,8 +225,9 @@ class GuiSessionBridge:
 
     def _deliver_round_completion(self, fact: RoundCompletionFact) -> None:
         text = render_round_completion(fact)
+        result = build_gui_round_result(fact)
         if not fact.has_next_round:
-            self._events.put(RoundCompleted(text, None))
+            self._events.put(RoundCompleted(text, None, result))
             return
 
         reply: Queue[object] = Queue(maxsize=1)
@@ -218,7 +237,7 @@ class GuiSessionBridge:
                 raise GuiBridgeError("another GUI interaction is already active")
             request_id = self._reserve_request_id()
             self._confirmation = _PendingConfirmation(request_id, reply)
-            self._events.put(RoundCompleted(text, request_id))
+            self._events.put(RoundCompleted(text, request_id, result))
 
         result = reply.get()
         if result is _CLOSED:

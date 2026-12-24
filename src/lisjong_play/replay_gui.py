@@ -10,14 +10,16 @@ import argparse
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from lisjong_play.gui import GuiUnavailableError, load_tk
-from lisjong_play.gui_board import (
-    CENTER_PLACE,
-    TABLE_PLACE,
-    GuiBoardRenderer,
-    build_board_tile_images,
-    clear_frame,
-    configure_board_styles,
+from lisjong_play.gui_board import GuiBoardRenderer
+from lisjong_play.gui_model import GuiBoardView, orient_board
+from lisjong_play.gui_shell import (
+    GuiUnavailableError,
+    TableShell,
+    apply_theme,
+    bind_shortcuts,
+    load_tk,
+    open_root,
+    typing_in_field,
 )
 from lisjong_play.replay_controller import (
     SPEED_CHOICES,
@@ -29,8 +31,12 @@ from lisjong_play.replay_source import (
     ReplayTimeline,
     load_replay_timeline,
 )
+from lisjong_play.table_scene import SceneOptions
 
 _NO_RECORD_MESSAGE = "牌譜を開いてください。"
+_REJECTED_MESSAGE = "牌譜を読み込めませんでした。"
+_DECIDING_SEAT_VIEW = "手番の席"
+VIEWPOINTS = (_DECIDING_SEAT_VIEW, "P1", "P2", "P3", "P4")
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -66,97 +72,112 @@ class _TkReplayApplication:
         self._tk = tk
         self._ttk = ttk
         self._messagebox = messagebox
-        self._scrolledtext = scrolledtext
         self._filedialog = filedialog
         self._load_timeline = timeline_loader
         self._controller: ReplayController | None = None
         self._playback_job: Any = None
-        self._tile_images = build_board_tile_images(tk)
-        self._board_renderer = GuiBoardRenderer(ttk, self._tile_images)
 
-        root.title("lisjong-play 牌譜Replay Viewer")
-        root.geometry("1180x900")
-        root.minsize(920, 720)
+        family = apply_theme(root, ttk)
+        self._shell = TableShell(
+            root, ttk=ttk, scrolledtext=scrolledtext, side_title="結果と牌譜の情報"
+        )
+        self._board_renderer = GuiBoardRenderer(
+            tk, self._shell.table_area, font_family=family
+        )
+        self._board_renderer.canvas.pack(fill="both", expand=True)
+        self._build_toolbar()
+        self._build_controls()
+        bind_shortcuts(
+            root,
+            {
+                "<Left>": self._to_previous,
+                "<Right>": self._to_next,
+                "<Prior>": self._to_previous_round,
+                "<Next>": self._to_next_round,
+                "<Home>": self._to_first,
+                "<space>": self._toggle_playback,
+                "<Key-v>": self._next_viewpoint,
+                "<Key-l>": self._shell.toggle_side,
+                "<F11>": self._shell.toggle_fullscreen,
+                "<Escape>": self._leave_fullscreen,
+            },
+            blocked=lambda: typing_in_field(root),
+        )
         root.protocol("WM_DELETE_WINDOW", self._close)
-        self._configure_style()
-        self._build_layout()
+        self._board_renderer.show_message(_NO_RECORD_MESSAGE)
+        self._board_renderer.preload_faces()
         if initial_path is not None:
             self._open_path(initial_path)
 
-    def _configure_style(self) -> None:
-        style = self._ttk.Style(self._root)
-        configure_board_styles(style)
-        style.configure("Primary.TButton", padding=(12, 8))
-
-    def _build_layout(self) -> None:
-        main = self._ttk.Frame(self._root, padding=12)
-        main.pack(fill="both", expand=True)
-
-        top = self._ttk.Frame(main)
-        top.pack(fill="x", pady=(0, 8))
-        self._ttk.Button(
-            top, text="牌譜を開く", style="Primary.TButton", command=self._choose_record
+    def _build_toolbar(self) -> None:
+        ttk, bar = self._ttk, self._shell.toolbar
+        ttk.Button(
+            bar, text="牌譜を開く", style="Primary.TButton", command=self._choose_record
         ).pack(side="left")
-        self._status_var = self._tk.StringVar(value=_NO_RECORD_MESSAGE)
-        self._ttk.Label(top, textvariable=self._status_var).pack(side="left", padx=12)
-
-        # Live Human Playと同じく、緑の卓面へcontent-sizedのseatをanchorする。
-        self._table = self._ttk.Frame(main, style="Table.TFrame", padding=4)
-        self._table.pack(fill="both", expand=True)
-        self._seat_frames: dict[str, Any] = {}
-        for position, (relx, rely, anchor, x, y) in TABLE_PLACE.items():
-            frame = self._ttk.Frame(self._table, style="Seat.TFrame", padding=2)
-            frame.place(relx=relx, rely=rely, anchor=anchor, x=x, y=y)
-            self._seat_frames[position] = frame
-        self._center = self._ttk.Frame(self._table, style="Seat.TFrame", padding=4)
-        relx, rely, anchor = CENTER_PLACE
-        self._center.place(relx=relx, rely=rely, anchor=anchor)
-
-        self._hand = self._ttk.LabelFrame(
-            main, text="このdecision seatの手牌（recordが保持する範囲）", padding=8
+        self._status_var = self._tk.StringVar(value="")
+        ttk.Label(bar, textvariable=self._status_var).pack(side="left", padx=12)
+        ttk.Button(bar, text="記録", command=self._shell.toggle_side, takefocus=0).pack(
+            side="right", padx=(16, 0)
         )
-        self._hand.pack(fill="x", pady=(8, 4))
+        self._view_var = self._tk.StringVar(value=_DECIDING_SEAT_VIEW)
+        view = ttk.Combobox(
+            bar,
+            textvariable=self._view_var,
+            values=list(VIEWPOINTS),
+            state="readonly",
+            width=9,
+            takefocus=0,
+        )
+        view.pack(side="right")
+        view.bind("<<ComboboxSelected>>", self._apply_viewpoint)
+        ttk.Label(bar, text="手前に置く席", style="Muted.TLabel").pack(
+            side="right", padx=(0, 6)
+        )
 
-        controls = self._ttk.Frame(main)
-        controls.pack(fill="x", pady=4)
+    def _build_controls(self) -> None:
+        ttk, controls = self._ttk, self._shell.add_controls()
+        controls.columnconfigure(0, weight=1)
+        self._scale = ttk.Scale(
+            controls, from_=0, to=1, command=self._seek, takefocus=0
+        )
+        self._scale.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        row = ttk.Frame(controls)
+        row.grid(row=1, column=0, sticky="ew")
         self._buttons: dict[str, Any] = {}
         for key, text, command in (
-            ("first", "|< 先頭", self._to_first),
-            ("previous_round", "<< 前局", self._to_previous_round),
-            ("previous", "< 前へ", self._to_previous),
-            ("next", "次へ >", self._to_next),
-            ("next_round", "次局 >>", self._to_next_round),
+            ("first", "先頭", self._to_first),
+            ("previous_round", "前の局", self._to_previous_round),
+            ("previous", "1手戻る", self._to_previous),
+            ("next", "1手進む", self._to_next),
+            ("next_round", "次の局", self._to_next_round),
         ):
-            button = self._ttk.Button(controls, text=text, command=command)
-            button.pack(side="left", padx=3)
+            button = ttk.Button(row, text=text, command=command, takefocus=0)
+            button.pack(side="left", padx=(0, 6))
             self._buttons[key] = button
-        self._play_button = self._ttk.Button(
-            controls, text="▶ 再生", command=self._toggle_playback
+        self._play_button = ttk.Button(
+            row,
+            text="再生",
+            style="Primary.TButton",
+            command=self._toggle_playback,
+            takefocus=0,
         )
-        self._play_button.pack(side="left", padx=(16, 3))
-        self._ttk.Label(controls, text="速度").pack(side="left", padx=(16, 4))
+        self._play_button.pack(side="left", padx=(10, 6))
+        ttk.Label(row, text="速度").pack(side="left", padx=(10, 6))
         self._speed_var = self._tk.StringVar(value="1.0")
-        self._speed_box = self._ttk.Combobox(
-            controls,
+        self._speed_box = ttk.Combobox(
+            row,
             textvariable=self._speed_var,
             values=[f"{speed}" for speed in SPEED_CHOICES],
             state="readonly",
             width=6,
+            takefocus=0,
         )
         self._speed_box.pack(side="left")
         self._speed_box.bind("<<ComboboxSelected>>", self._apply_speed)
-
         self._position_var = self._tk.StringVar(value="")
-        self._ttk.Label(main, textvariable=self._position_var).pack(fill="x", pady=2)
-
-        info = self._ttk.LabelFrame(
-            main, text="局結果 / 半荘結果 / record情報", padding=6
+        ttk.Label(row, textvariable=self._position_var, style="Muted.TLabel").pack(
+            side="right"
         )
-        info.pack(fill="both", pady=(4, 0))
-        self._info = self._scrolledtext.ScrolledText(
-            info, height=12, wrap="word", state="disabled"
-        )
-        self._info.pack(fill="both", expand=True)
         self._set_controls_enabled(False)
 
     def _choose_record(self) -> None:
@@ -175,7 +196,10 @@ class _TkReplayApplication:
         except ReplayLoadError as error:
             self._controller = None
             self._set_controls_enabled(False)
-            self._status_var.set("牌譜を読み込めませんでした。")
+            # rejectされたrecordが直前のrecordの盤面を残したまま見えないよう、
+            # 表示中の卓も消す。
+            self._board_renderer.show_message(_REJECTED_MESSAGE)
+            self._status_var.set(_REJECTED_MESSAGE)
             self._set_info(str(error))
             self._messagebox.showerror("牌譜エラー", str(error), parent=self._root)
             return
@@ -183,6 +207,7 @@ class _TkReplayApplication:
         self._speed_var.set(f"{self._controller.speed}")
         self._set_controls_enabled(True)
         self._status_var.set(f"seed={timeline.seed} / {timeline.game_mode}")
+        self._scale.configure(to=max(1, len(timeline.frames) - 1))
         self._refresh()
 
     def _to_first(self) -> None:
@@ -199,6 +224,28 @@ class _TkReplayApplication:
 
     def _to_next_round(self) -> None:
         self._navigate(lambda controller: controller.to_next_round())
+
+    def _seek(self, value: str) -> None:
+        """位置sliderを動かした分だけ移動する。表示更新による変化は無視する。"""
+        controller = self._controller
+        if controller is None:
+            return
+        last = len(controller.timeline.frames) - 1
+        index = max(0, min(last, round(float(value))))
+        if index != controller.index:
+            self._navigate(lambda target: target.to_index(index))
+
+    def _next_viewpoint(self) -> None:
+        index = (VIEWPOINTS.index(self._view_var.get()) + 1) % len(VIEWPOINTS)
+        self._view_var.set(VIEWPOINTS[index])
+        self._refresh()
+
+    def _apply_viewpoint(self, _event: Any = None) -> None:
+        self._board_renderer.canvas.focus_set()
+        self._refresh()
+
+    def _leave_fullscreen(self) -> None:
+        self._shell.leave_fullscreen()
 
     def _navigate(self, move: Callable[[ReplayController], bool]) -> None:
         """手動navigationはauto-playを止めてからcursorを動かす。"""
@@ -249,6 +296,8 @@ class _TkReplayApplication:
         self._root.after_cancel(job)
 
     def _apply_speed(self, _event: Any = None) -> None:
+        # 選択欄にfocusが残ると、再生のkey操作が効かなくなる。
+        self._board_renderer.canvas.focus_set()
         controller = self._controller
         if controller is None:
             return
@@ -265,22 +314,15 @@ class _TkReplayApplication:
         if controller is None:
             return
         position = controller.position()
-        self._board_renderer.render_board(
-            position.frame.board,
-            (),
-            seat_frames=self._seat_frames,
-            center=self._center,
-            hand=self._hand,
-        )
+        self._render(position.frame.board)
+        self._scale.set(controller.index)
         self._position_var.set(
             f"{position.round.label}"
             f"  /  局 {position.round_number}/{position.round_count}"
             f"  /  手順 {position.frame_number}/{position.frame_count}"
             f"  /  step {position.frame.step_ordinal}"
         )
-        self._play_button.configure(
-            text="⏸ 一時停止" if controller.playing else "▶ 再生"
-        )
+        self._play_button.configure(text="一時停止" if controller.playing else "再生")
         self._buttons["first"].configure(
             state="disabled" if position.at_first else "normal"
         )
@@ -300,27 +342,28 @@ class _TkReplayApplication:
             )
         )
 
+    def _render(self, board: GuiBoardView) -> None:
+        """手番の席を手前に置く既定の見せ方か、選んだ席に固定した卓で描く。"""
+        viewpoint = self._view_var.get()
+        if viewpoint == _DECIDING_SEAT_VIEW:
+            options = SceneOptions(prompt=board.decision_label)
+        else:
+            board = orient_board(board, viewpoint)
+            options = SceneOptions(large_hand=False, prompt=board.decision_label)
+        self._board_renderer.render_board(board, options=options)
+
     def _set_controls_enabled(self, enabled: bool) -> None:
         state = "normal" if enabled else "disabled"
         for button in self._buttons.values():
             button.configure(state=state)
         self._play_button.configure(state=state)
         self._speed_box.configure(state="readonly" if enabled else "disabled")
+        self._scale.configure(state=state)
         if not enabled:
-            # rejectされたrecordが直前のrecordの盤面を残したまま見えないよう、
-            # 表示中の卓もすべて消す。
             self._position_var.set("")
-            clear_frame(self._center)
-            clear_frame(self._hand)
-            for frame in self._seat_frames.values():
-                clear_frame(frame)
 
     def _set_info(self, text: str) -> None:
-        self._info.configure(state="normal")
-        self._info.delete("1.0", "end")
-        self._info.insert("end", text.rstrip() + "\n")
-        self._info.see("1.0")
-        self._info.configure(state="disabled")
+        self._shell.log.replace(text)
 
     def _close(self) -> None:
         """closeでauto-play timerを必ず解放する。"""
@@ -333,12 +376,7 @@ class _TkReplayApplication:
 def launch_replay_gui(*, path: str | None = None) -> None:
     """Tk rootを生成し、牌譜Replay Viewerを起動する。"""
     tk, ttk, messagebox, scrolledtext, filedialog = load_tk()
-    try:
-        root = tk.Tk()
-    except tk.TclError as error:
-        raise GuiUnavailableError(
-            "GUI displayを初期化できません。desktop sessionで実行してください。"
-        ) from error
+    root = open_root(tk, title="lisjong-play 牌譜再生")
     _TkReplayApplication(
         root,
         tk=tk,

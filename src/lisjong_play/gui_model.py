@@ -1,16 +1,31 @@
 """Player-safe engine valuesからTk非依存のGUI表示modelを構築する。"""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 from lisjong_engine.action_descriptor import (
     ActionDescriptor,
+    AnkanActionDescriptor,
+    ChiActionDescriptor,
+    DaiminkanActionDescriptor,
     DiscardActionDescriptor,
+    KakanActionDescriptor,
+    NineTerminalsActionDescriptor,
     PassActionDescriptor,
+    PonActionDescriptor,
+    RiichiActionDescriptor,
+    RonActionDescriptor,
+    TsumoActionDescriptor,
     is_action_descriptor,
 )
+from lisjong_engine.dora import dora_tile_type
 from lisjong_engine.observation import ObservationDecisionKind, SeatObservation
-from lisjong_engine.public_state import PublicDiscard, PublicMeld, PublicRiichiStatus
+from lisjong_engine.public_state import (
+    PublicDiscard,
+    PublicMeld,
+    PublicRiichiStatus,
+    PublicTile,
+)
 from lisjong_engine.seat import Seat
 
 from lisjong_play.formatting import (
@@ -22,12 +37,20 @@ from lisjong_play.formatting import (
     format_wind,
     tile_sort_key,
 )
-from lisjong_play.seat_display import SEAT_ORDER, round_seat_label
+from lisjong_play.seat_display import (
+    SEAT_ORDER,
+    fixed_seat_name,
+    round_seat_label,
+    seat_wind_label,
+)
 
 TablePosition = Literal["bottom", "right", "top", "left"]
 ActionStyle = Literal["discard", "tsumogiri", "pass", "action"]
+# 操作buttonの色分けと文言だけに使う種別。合法性や優先順位は表さない。
+ActionKind = Literal["discard", "call", "riichi", "win", "draw", "pass"]
 
-_POSITIONS: tuple[TablePosition, ...] = ("bottom", "right", "top", "left")
+#: 手前から反時計回り。席の並び順(P1 -> P2 -> P3 -> P4)と一致する。
+TABLE_POSITIONS: tuple[TablePosition, ...] = ("bottom", "right", "top", "left")
 _DECISION_LABELS = {
     ObservationDecisionKind.TURN: "自摸番",
     ObservationDecisionKind.RIICHI_DISCARD: "立直宣言牌選択",
@@ -35,10 +58,12 @@ _DECISION_LABELS = {
     ObservationDecisionKind.KAKAN_REACTION: "加槓への反応",
     ObservationDecisionKind.ANKAN_REACTION: "暗槓への反応",
 }
+RIICHI_PENDING_LABEL = "宣言中"
+RIICHI_ESTABLISHED_LABEL = "立直"
 _RIICHI_LABELS = {
     PublicRiichiStatus.NONE: "",
-    PublicRiichiStatus.PENDING: "宣言中",
-    PublicRiichiStatus.ESTABLISHED: "立直",
+    PublicRiichiStatus.PENDING: RIICHI_PENDING_LABEL,
+    PublicRiichiStatus.ESTABLISHED: RIICHI_ESTABLISHED_LABEL,
 }
 
 
@@ -58,6 +83,7 @@ class GuiRiverTile:
     is_tsumogiri: bool
     is_riichi_declaration: bool
     called_by: str | None
+    is_latest: bool = False
 
 
 @dataclass(frozen=True)
@@ -80,11 +106,19 @@ class GuiSeatView:
     riichi: str
     melds: tuple[GuiMeldView, ...]
     river: tuple[GuiRiverTile, ...]
+    name: str = ""
+    wind: str = ""
+    is_dealer: bool = False
 
 
 @dataclass(frozen=True)
 class GuiBoardView:
-    """1回のHuman decisionで表示するviewer-relative卓。"""
+    """1回のdecisionで表示するviewer-relative卓。
+
+    `round_label` / `center_detail`は1行のtext表示用、`round_name`以降は卓の
+    中央情報を部品ごとに描くための同じ事実である。`hand_position`は、この
+    boardが持つ手牌の持ち主が座る位置を表す。
+    """
 
     round_label: str
     decision_label: str
@@ -93,19 +127,34 @@ class GuiBoardView:
     seats: tuple[GuiSeatView, ...]
     hand_tiles: tuple[str, ...]
     drawn_tile: str | None
+    round_name: str = ""
+    honba: int = 0
+    riichi_sticks: int = 0
+    live_wall_remaining: int | None = None
+    hand_position: TablePosition = "bottom"
+    active_position: TablePosition | None = None
+    dora_tiles: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
 class GuiActionView:
-    """original option indexへ対応するGUI button表示。"""
+    """original option indexへ対応するGUI button表示。
+
+    `title` / `tiles` / `called_tile`は牌画像つきbuttonのための構造化表示で、
+    `label`と同じdescriptorから作る。`tiles`は操作後に晒す牌の組である。
+    """
 
     option_index: int
     label: str
     style: ActionStyle
     tile_label: str | None
+    kind: ActionKind = "discard"
+    title: str = ""
+    tiles: tuple[str, ...] = ()
+    called_tile: str | None = None
 
 
-def _river_tile(discard: PublicDiscard) -> GuiRiverTile:
+def _river_tile(discard: PublicDiscard, *, latest_order: int) -> GuiRiverTile:
     return GuiRiverTile(
         tile=format_tile(discard.tile),
         is_tsumogiri=discard.is_tsumogiri,
@@ -113,10 +162,12 @@ def _river_tile(discard: PublicDiscard) -> GuiRiverTile:
         called_by=(
             format_seat(discard.called_by) if discard.called_by is not None else None
         ),
+        is_latest=discard.order == latest_order,
     )
 
 
-def _meld_view(meld: PublicMeld) -> GuiMeldView:
+def build_gui_meld_view(meld: PublicMeld) -> GuiMeldView:
+    """engineのpublic meldを表示用の値へ変換する。"""
     return GuiMeldView(
         type_label=format_meld_type(meld.meld_type),
         tiles=tuple(
@@ -132,7 +183,39 @@ def _meld_view(meld: PublicMeld) -> GuiMeldView:
 def _position(seat: Seat, viewer_seat: Seat) -> TablePosition:
     viewer_index = SEAT_ORDER.index(viewer_seat)
     seat_index = SEAT_ORDER.index(seat)
-    return _POSITIONS[(seat_index - viewer_index) % len(SEAT_ORDER)]
+    return TABLE_POSITIONS[(seat_index - viewer_index) % len(SEAT_ORDER)]
+
+
+def orient_board(board: GuiBoardView, seat_name: str) -> GuiBoardView:
+    """指定した固定席が手前に来るよう、席の並びだけを回した卓を返す。
+
+    手牌の持ち主や公開情報は変わらない。手牌は`hand_position`の席に残る。
+    """
+    anchor = next((seat for seat in board.seats if seat.name == seat_name), None)
+    if anchor is None:
+        raise GuiProjectionError(f"unknown seat: {seat_name!r}")
+    offset = TABLE_POSITIONS.index(anchor.position)
+
+    def turned(position: TablePosition) -> TablePosition:
+        return TABLE_POSITIONS[(TABLE_POSITIONS.index(position) - offset) % 4]
+
+    active = board.active_position
+    return replace(
+        board,
+        seats=tuple(
+            replace(seat, position=turned(seat.position)) for seat in board.seats
+        ),
+        hand_position=turned(board.hand_position),
+        active_position=None if active is None else turned(active),
+    )
+
+
+def _dora_tile_labels(indicators: tuple[PublicTile, ...]) -> tuple[str, ...]:
+    """表示牌が指すドラの牌label。対応規則はengineの公開関数へ委ねる。"""
+    return tuple(
+        format_tile(PublicTile(dora_tile_type(indicator.tile_type)))
+        for indicator in indicators
+    )
 
 
 def build_gui_board_view(
@@ -169,6 +252,11 @@ def build_gui_board_view(
     riichi = {value.seat: value.status for value in observation.riichi_states}
     melds = {value.seat: value.melds for value in observation.melds}
     discards = {value.seat: value.discards for value in observation.discards}
+    # 直前の打牌は局内通番の最大値で決まる。snapshotの差分からは推測しない。
+    latest_order = max(
+        (discard.order for values in discards.values() for discard in values),
+        default=-1,
+    )
 
     seats = []
     for seat in Seat:
@@ -184,11 +272,14 @@ def build_gui_board_view(
                 label=round_seat_label(seat, observation.dealer_seat),
                 score=scores[seat],
                 riichi=riichi_label,
-                melds=tuple(_meld_view(value) for value in melds[seat]),
+                melds=tuple(build_gui_meld_view(value) for value in melds[seat]),
                 river=tuple(
-                    _river_tile(value)
+                    _river_tile(value, latest_order=latest_order)
                     for value in sorted(discards[seat], key=lambda item: item.order)
                 ),
+                name=fixed_seat_name(seat),
+                wind=seat_wind_label(seat, observation.dealer_seat)[:1],
+                is_dealer=seat is observation.dealer_seat,
             )
         )
 
@@ -213,11 +304,12 @@ def build_gui_board_view(
         if observation.drawn_tile is not None
         else None
     )
+    round_name = (
+        f"{format_wind(observation.prevailing_wind)}{observation.hand_number}局"
+    )
+    viewer_position = _position(observation.viewer_seat, orientation_seat)
     return GuiBoardView(
-        round_label=(
-            f"{format_wind(observation.prevailing_wind)}{observation.hand_number}局 "
-            f"{observation.honba}本場"
-        ),
+        round_label=f"{round_name} {observation.honba}本場",
         decision_label=decision_label,
         center_detail=(
             f"供託 {observation.riichi_sticks}本 / "
@@ -229,6 +321,51 @@ def build_gui_board_view(
         seats=tuple(seats),
         hand_tiles=hand_tiles,
         drawn_tile=drawn_tile,
+        round_name=round_name,
+        honba=observation.honba,
+        riichi_sticks=observation.riichi_sticks,
+        live_wall_remaining=observation.remaining_live_wall_count,
+        hand_position=viewer_position,
+        active_position=viewer_position,
+        dora_tiles=_dora_tile_labels(observation.dora_indicators),
+    )
+
+
+def _action_presentation(
+    option: ActionDescriptor,
+) -> tuple[ActionKind, str, tuple[str, ...], str | None]:
+    """button用の(種別, 見出し, 晒す牌, 鳴く牌)。未知のvariantはfail closeする。"""
+    if isinstance(option, DiscardActionDescriptor):
+        return ("discard", "ツモ切り" if option.is_tsumogiri else "打牌", (), None)
+    if isinstance(option, PassActionDescriptor):
+        return ("pass", "パス", (), None)
+    if isinstance(option, RiichiActionDescriptor):
+        return ("riichi", "立直", (), None)
+    if isinstance(option, NineTerminalsActionDescriptor):
+        return ("draw", "九種九牌", (), None)
+    if isinstance(option, TsumoActionDescriptor):
+        return ("win", "ツモ", (format_tile(option.tile),), None)
+    if isinstance(option, RonActionDescriptor):
+        return ("win", "ロン", (format_tile(option.tile),), None)
+    if isinstance(option, AnkanActionDescriptor):
+        return ("call", "暗槓", tuple(format_tile(tile) for tile in option.tiles), None)
+    if isinstance(option, KakanActionDescriptor):
+        return ("call", "加槓", (format_tile(option.tile),), None)
+    for descriptor_type, title in (
+        (ChiActionDescriptor, "チー"),
+        (PonActionDescriptor, "ポン"),
+        (DaiminkanActionDescriptor, "大明槓"),
+    ):
+        if isinstance(option, descriptor_type):
+            tiles = sorted((option.tile, *option.consumed_tiles), key=tile_sort_key)
+            return (
+                "call",
+                title,
+                tuple(format_tile(tile) for tile in tiles),
+                format_tile(option.tile),
+            )
+    raise UnsupportedActionDescriptorError(
+        f"unsupported ActionDescriptor type: {type(option).__name__}"
     )
 
 
@@ -260,12 +397,17 @@ def build_gui_action_views(
         else:
             style = "action"
             tile_label = None
+        kind, title, tiles, called_tile = _action_presentation(option)
         views.append(
             GuiActionView(
                 option_index=index,
                 label=label,
                 style=style,
                 tile_label=tile_label,
+                kind=kind,
+                title=title,
+                tiles=tiles,
+                called_tile=called_tile,
             )
         )
     return tuple(views)

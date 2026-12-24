@@ -1,22 +1,23 @@
-"""Tkinter desktop GUI prototype entry point。
+"""Human Play GUI。engineはworker thread、画面はTk main threadで動かす。
 
-TkinterはGUI起動時だけimportし、CLI runtimeをoptional GUI dependencyから分離する。
+この画面が持つのは表示と入力の受け渡しだけである。
+
+- 合法手・点数・進行は`lisjong_engine`が決め、GUIは渡された選択肢から選ぶ。
+- AIの打牌を1手ずつ見せる間は`TablePlayback`が決め、engineへは影響しない。
+- 局結果・半荘結果・開始設定・操作説明は、卓と同じCanvasへ重ねて描く。
 """
 
 import argparse
+import random
 import threading
+import time
+from collections import deque
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
+from functools import partial
 from typing import Any, cast
 
-from lisjong_play.gui_board import (
-    CENTER_PLACE,
-    GUI_RIVER_LEGEND,
-    TABLE_PLACE,
-    GuiBoardRenderer,
-    build_board_tile_images,
-    clear_frame,
-    configure_board_styles,
-)
+from lisjong_play.gui_board import GUI_RIVER_LEGEND, GuiBoardRenderer
 from lisjong_play.gui_bridge import (
     DecisionRequested,
     GuiBridgeError,
@@ -29,76 +30,102 @@ from lisjong_play.gui_bridge import (
     SessionFinished,
     run_gui_worker,
 )
-from lisjong_play.gui_model import GuiActionView, GuiBoardView
+from lisjong_play.gui_model import GuiBoardView
+from lisjong_play.gui_playback import (
+    DEFAULT_SPEED,
+    PLAYBACK_SPEEDS,
+    AutomationSettings,
+    PlaybackStep,
+    TablePlayback,
+    automatic_choice,
+    forced_pass,
+)
+from lisjong_play.gui_result import GuiMatchResultView
+from lisjong_play.gui_shell import (
+    HIGHLIGHT,
+    SURFACE_RAISED,
+    TEXT,
+    GuiUnavailableError,
+    TableShell,
+    apply_theme,
+    bind_shortcuts,
+    load_tk,
+    open_root,
+    typing_in_field,
+)
+from lisjong_play.overlay_scene import (
+    COMMAND_CLOSE_HELP,
+    COMMAND_CONTINUE,
+    COMMAND_MENU,
+    COMMAND_NEW_SEED,
+    COMMAND_OPPONENT,
+    COMMAND_RANDOM_SEED,
+    COMMAND_REPLAY_SEED,
+    COMMAND_SHOW_TABLE,
+    COMMAND_START,
+    COMMAND_WIN,
+    OpponentCard,
+    build_help_scene,
+    build_match_result_scene,
+    build_round_result_scene,
+    build_start_scene,
+    seed_field_rect,
+)
 from lisjong_play.session import (
     DEFAULT_OPPONENT,
     DEFAULT_SEED,
     OPPONENT_CHOICES,
     OpponentName,
 )
+from lisjong_play.table_scene import (
+    Scene,
+    SceneOptions,
+    action_keys,
+    panel_actions,
+)
+
+OPPONENT_CARDS = (
+    OpponentCard(
+        "minimal",
+        "minimal",
+        ("和了できるときだけ和了し、", "ほかは決まった順に選ぶ", "動作確認向けの相手"),
+    ),
+    OpponentCard(
+        "combined",
+        "combined",
+        ("牌の受け入れと打点で進め、", "立直には現物で守る", "鳴かずに門前で打つ"),
+    ),
+    OpponentCard(
+        "yakuhai-call",
+        "yakuhai-call",
+        ("打点と守りの判断に加え、", "役牌から鳴いて進める", "実験中の相手"),
+    ),
+)
+_PROMPTS = {
+    "自摸番": "あなたの番です。捨てる牌を選んでください",
+    "立直宣言牌選択": "立直して捨てる牌を選んでください",
+}
+_NEXT_ROUND_MESSAGE = "次の局を準備しています…"
+_START_MESSAGE = "配牌しています…"
+_RETURN_TO_RESULT_PROMPT = "クリックか Enter で結果へ戻る"
+# 演出を飛ばすclickが、直後に現れた手牌やbuttonへ当たるのを防ぐ秒数。
+_INPUT_GUARD_SECONDS = 0.2
+_RESULT_GUARD_SECONDS = 0.6
+_RANDOM_SEED_LIMIT = 1_000_000_000
+_OWN_NAME = "P1"
 
 
-class GuiUnavailableError(RuntimeError):
-    """Tkinterまたはdesktop displayを利用できない場合。"""
+@dataclass(frozen=True)
+class _RoundResultReady:
+    """和了の演出が終わり、局結果を開く順番になったことを表す内部event。"""
 
-
-_ACTION_CONTROL_WIDTH = 16
-_ACTION_ROW_CAPACITY = 14
-_WIDE_ACTION_UNITS = 4
-_LOG_VISIBLE_LINES = 2
-_HAND_DISCARD_INSTRUCTION = "手牌から打牌を選択してください。"
-_HAND_STYLES = frozenset({"discard", "tsumogiri"})
-
-
-def _only_pass_option_index(actions: Sequence[GuiActionView]) -> int | None:
-    """選択の余地がないpass requestだけをGUI操作なしで確定する。"""
-    if len(actions) == 1 and actions[0].style == "pass":
-        return actions[0].option_index
-    return None
-
-
-def _non_hand_actions(actions: Sequence[GuiActionView]) -> tuple[GuiActionView, ...]:
-    """手牌へ移した打牌 / ツモ切りを除いた、操作panelへ残す選択肢。"""
-    return tuple(action for action in actions if action.style not in _HAND_STYLES)
-
-
-def _action_units(action: GuiActionView) -> int:
-    return 1 if action.style in _HAND_STYLES else _WIDE_ACTION_UNITS
-
-
-def _partition_action_rows(
-    actions: Sequence[GuiActionView],
-) -> tuple[tuple[GuiActionView, ...], ...]:
-    """platform差があっても操作が横にはみ出さないbounded rowへ分割する。"""
-    rows: list[tuple[GuiActionView, ...]] = []
-    current: list[GuiActionView] = []
-    used_units = 0
-    for action in actions:
-        units = _action_units(action)
-        if current and used_units + units > _ACTION_ROW_CAPACITY:
-            rows.append(tuple(current))
-            current = []
-            used_units = 0
-        current.append(action)
-        used_units += units
-    if current:
-        rows.append(tuple(current))
-    return tuple(rows)
-
-
-def _action_button_attributes(action: GuiActionView) -> tuple[str, str, int]:
-    """手牌以外のwide action button向けの表示属性。"""
-    return (
-        action.label.replace(" / ", "\n"),
-        "Primary.TButton",
-        _ACTION_CONTROL_WIDTH,
-    )
+    event: RoundCompleted
 
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="lisjong-play-gui",
-        description="Human EAST vs selected Policy x3 のGUI prototypeを起動します。",
+        description="Human EAST vs selected Policy x3 のGUIを起動します。",
     )
     parser.add_argument(
         "--opponent",
@@ -115,22 +142,10 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def load_tk() -> tuple[Any, Any, Any, Any, Any]:
-    """live GUIとReplay Viewerが共有するTk moduleのbootstrap。"""
-    try:
-        import tkinter as tk
-        from tkinter import filedialog, messagebox, scrolledtext, ttk
-    except ImportError as error:
-        raise GuiUnavailableError(
-            "Tkinterを読み込めません。Tk対応のPython 3.14を使用してください。"
-        ) from error
-    return tk, ttk, messagebox, scrolledtext, filedialog
-
-
 class _TkGuiApplication:
-    """Tk main threadだけでwidgetを操作するprototype application。"""
+    """Tk main threadだけでwidgetを操作するHuman Play画面。"""
 
-    _POLL_INTERVAL_MS = 40
+    _POLL_INTERVAL_MS = 30
 
     def __init__(
         self,
@@ -142,308 +157,541 @@ class _TkGuiApplication:
         scrolledtext: Any,
         seed: int,
         opponent: OpponentName,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._root = root
         self._tk = tk
         self._ttk = ttk
         self._messagebox = messagebox
-        self._scrolledtext = scrolledtext
+        self._clock = clock
         self._bridge: GuiSessionBridge | None = None
         self._worker: threading.Thread | None = None
-        self._active_decision_id: int | None = None
-        self._tile_images = build_board_tile_images(tk)
-        self._board_renderer = GuiBoardRenderer(
-            ttk, self._tile_images, on_select_action=self._choose_action
-        )
+        self._playback = TablePlayback()
+        self._queue: deque[GuiEvent | _RoundResultReady] = deque()
+        self._resume_at = 0.0
+        self._input_ready_at = 0.0
+        self._skipping = False
+        self._request: DecisionRequested | None = None
+        self._round_result: RoundCompleted | None = None
+        self._win_index = 0
+        self._viewing_table = False
+        self._match_result: GuiMatchResultView | None = None
+        self._menu_visible = False
+        self._help_visible = False
+        self._logged_round = ""
+        self._early_lines: list[str] = []
+        self._session_seed = seed
 
-        root.title("lisjong-play GUI prototype")
-        root.geometry("1180x860")
-        root.minsize(920, 700)
+        self._font_family = apply_theme(root, ttk)
+        self._shell = TableShell(
+            root, ttk=ttk, scrolledtext=scrolledtext, side_title="対局の記録"
+        )
+        self._renderer = GuiBoardRenderer(
+            tk,
+            self._shell.table_area,
+            on_select_action=self._select_with_pointer,
+            on_command=self._run_with_pointer,
+            on_background_click=self._advance_by_click,
+            font_family=self._font_family,
+        )
+        self._renderer.canvas.pack(fill="both", expand=True)
+        self._build_toolbar()
+        self._seed_var = tk.StringVar(value=str(seed))
+        self._opponent = opponent
+        self._seed_entry = tk.Entry(
+            self._renderer.canvas,
+            textvariable=self._seed_var,
+            background=SURFACE_RAISED,
+            foreground=TEXT,
+            insertbackground=TEXT,
+            highlightthickness=1,
+            highlightcolor=HIGHLIGHT,
+            relief="flat",
+            justify="center",
+        )
+        self._seed_entry.bind("<Return>", lambda _event: self._start_session())
+        self._bind_keys()
         root.protocol("WM_DELETE_WINDOW", self._close)
-        self._configure_style()
-        self._build_layout(seed=seed, opponent=opponent)
+        self._show_menu()
+        self._renderer.preload_faces()
         root.after(self._POLL_INTERVAL_MS, self._poll_events)
 
-    def _configure_style(self) -> None:
-        style = self._ttk.Style(self._root)
-        configure_board_styles(style)
-        style.configure("Primary.TButton", padding=(12, 8))
+    # -- 画面の組み立て -----------------------------------------------------
 
-    def _build_layout(self, *, seed: int, opponent: OpponentName) -> None:
-        main = self._ttk.Frame(self._root, padding=8)
-        main.pack(fill="both", expand=True)
-        main.columnconfigure(0, weight=1)
-        main.rowconfigure(1, weight=1)
-
-        setup = self._ttk.Frame(main)
-        setup.grid(row=0, column=0, sticky="ew", pady=(0, 4))
-        self._ttk.Label(setup, text="Seed").pack(side="left")
-        self._seed_var = self._tk.StringVar(value=str(seed))
-        self._seed_entry = self._ttk.Entry(setup, textvariable=self._seed_var, width=12)
-        self._seed_entry.pack(side="left", padx=(6, 16))
-        self._ttk.Label(setup, text="Opponent").pack(side="left")
-        self._opponent_var = self._tk.StringVar(value=opponent)
-        self._opponent_box = self._ttk.Combobox(
-            setup,
-            textvariable=self._opponent_var,
-            values=OPPONENT_CHOICES,
+    def _build_toolbar(self) -> None:
+        ttk, bar = self._ttk, self._shell.toolbar
+        self._status_var = self._tk.StringVar(value="")
+        ttk.Label(bar, textvariable=self._status_var).pack(side="left")
+        self._leave_button = ttk.Button(
+            bar, text="対局をやめる", command=self._leave_session, takefocus=0
+        )
+        self._leave_button.pack(side="right", padx=(12, 0))
+        ttk.Button(bar, text="操作説明", command=self._show_help, takefocus=0).pack(
+            side="right", padx=(6, 0)
+        )
+        ttk.Button(bar, text="記録", command=self._shell.toggle_side, takefocus=0).pack(
+            side="right", padx=(16, 0)
+        )
+        self._speed_var = self._tk.StringVar(value=DEFAULT_SPEED)
+        speed = ttk.Combobox(
+            bar,
+            textvariable=self._speed_var,
+            values=[label for label, _ in PLAYBACK_SPEEDS],
             state="readonly",
-            width=18,
+            width=8,
+            takefocus=0,
         )
-        self._opponent_box.pack(side="left", padx=(6, 16))
-        self._start_button = self._ttk.Button(
-            setup,
-            text="対局開始",
-            style="Primary.TButton",
-            command=self._start_session,
+        speed.pack(side="right")
+        # 選び終えたらfocusを卓へ戻し、矢印keyで速度が変わり続けないようにする。
+        speed.bind(
+            "<<ComboboxSelected>>", lambda _event: self._renderer.canvas.focus_set()
         )
-        self._start_button.pack(side="left")
-        self._status_var = self._tk.StringVar(
-            value="設定を確認して対局を開始してください。"
+        ttk.Label(bar, text="演出", style="Muted.TLabel").pack(
+            side="right", padx=(16, 6)
         )
-        self._ttk.Label(setup, textvariable=self._status_var).pack(
-            side="right", padx=(12, 0)
+        self._confirm_var = self._tk.BooleanVar(value=False)
+        self._decline_var = self._tk.BooleanVar(value=False)
+        self._drawn_var = self._tk.BooleanVar(value=True)
+        for text, variable, command in (
+            ("2回クリックで打牌", self._confirm_var, self._apply_confirmation),
+            ("立直後は自動ツモ切り", self._drawn_var, self._apply_automation),
+            ("鳴きなし", self._decline_var, self._apply_automation),
+        ):
+            ttk.Checkbutton(
+                bar, text=text, variable=variable, command=command, takefocus=0
+            ).pack(side="right", padx=(10, 0))
+
+    def _bind_keys(self) -> None:
+        bindings: dict[str, Callable[[], None]] = {
+            "<Left>": lambda: self._move(-1),
+            "<Right>": lambda: self._move(1),
+            "<Return>": self._confirm,
+            "<KP_Enter>": self._confirm,
+            "<space>": self._fast_forward,
+            "<Escape>": self._escape,
+            "<F1>": self._show_help,
+            "<F11>": self._shell.toggle_fullscreen,
+            "<Key-l>": self._shell.toggle_side,
+            "<Key-p>": lambda: self._press("P"),
+        }
+        for digit in range(1, 10):
+            bindings[f"<Key-{digit}>"] = lambda key=str(digit): self._press(key)
+        bind_shortcuts(
+            self._root, bindings, blocked=lambda: typing_in_field(self._root)
         )
 
-        # 緑の卓全体を1枚のcanvas-like surfaceとして使い、各seatをcontent sizeで
-        # anchorする。3x3 cellへstretchしないため、河・副露・textが空き領域を使える。
-        self._table = self._ttk.Frame(main, style="Table.TFrame", padding=4)
-        self._table.grid(row=1, column=0, sticky="nsew", pady=(0, 2))
+    # -- 重ねる画面 ---------------------------------------------------------
 
-        self._seat_frames: dict[str, Any] = {}
-        for position, (relx, rely, anchor, x, y) in TABLE_PLACE.items():
-            frame = self._ttk.Frame(self._table, style="Seat.TFrame", padding=2)
-            frame.place(relx=relx, rely=rely, anchor=anchor, x=x, y=y)
-            self._seat_frames[position] = frame
+    def _refresh_overlay(self) -> None:
+        """いま重ねるべき画面を1つだけ選ぶ。操作説明を最前面に置く。
 
-        self._center = self._ttk.Frame(self._table, style="Seat.TFrame", padding=4)
-        relx, rely, anchor = CENTER_PLACE
-        self._center.place(relx=relx, rely=rely, anchor=anchor)
-        self._ttk.Label(
-            self._center,
-            text="卓情報はHuman decision時に更新されます",
-            style="Center.TLabel",
-            anchor="center",
-            justify="center",
-        ).pack()
+        結果画面は開いた時点の内容を持たせ、後から変わる状態を参照しない。
+        """
+        build: Callable[[int, int], Scene] | None = None
+        if self._help_visible:
+            build = partial(build_help_scene, GUI_RIVER_LEGEND)
+        elif self._menu_visible:
+            build = self._build_menu
+        elif self._match_result is not None:
+            build = partial(
+                build_match_result_scene, self._match_result, own_name=_OWN_NAME
+            )
+        elif self._round_result is not None and not self._viewing_table:
+            build = partial(
+                build_round_result_scene,
+                self._round_result.result,
+                win_index=self._win_index,
+            )
+        if self._help_visible or not self._menu_visible:
+            self._seed_entry.place_forget()
+        self._renderer.show_overlay(build)
 
-        # 凡例は卓の空いた左下の角へ置き、卓の外に1行を使わない。
-        self._ttk.Label(
-            self._table,
-            text=GUI_RIVER_LEGEND,
-            style="BoardText.TLabel",
-            font=("TkDefaultFont", 8),
-        ).place(relx=0.0, rely=1.0, anchor="sw")
+    def _build_menu(self, width: int, height: int) -> Scene:
+        x, y, across, down = seed_field_rect(width, height)
+        self._seed_entry.configure(font=(self._font_family, -max(9, down // 2)))
+        self._seed_entry.place(x=x, y=y, width=across, height=down)
+        return build_start_scene(OPPONENT_CARDS, self._opponent, width, height)
 
-        self._hand = self._ttk.LabelFrame(main, text="あなたの手牌", padding=4)
-        self._hand.grid(row=3, column=0, sticky="ew", pady=(4, 2))
-        self._ttk.Label(self._hand, text="対局開始後に表示されます").pack()
+    def _show_menu(self) -> None:
+        self._menu_visible = True
+        self._match_result = None
+        self._renderer.show_message("")
+        self._status_var.set("対戦相手と seed を選んでください")
+        self._leave_button.configure(state="disabled")
+        self._refresh_overlay()
+        self._renderer.canvas.focus_set()
 
-        self._actions = self._ttk.LabelFrame(main, text="操作", padding=4)
-        self._actions.grid(row=4, column=0, sticky="ew", pady=2)
-        self._ttk.Label(self._actions, text="操作待ちではありません").pack()
+    def _show_help(self) -> None:
+        self._help_visible = True
+        self._refresh_overlay()
 
-        log_frame = self._ttk.LabelFrame(main, text="進行・局結果", padding=4)
-        log_frame.grid(row=5, column=0, sticky="ew", pady=(2, 0))
-        log_frame.columnconfigure(0, weight=1)
-        self._log = self._scrolledtext.ScrolledText(
-            log_frame,
-            height=_LOG_VISIBLE_LINES,
-            wrap="word",
-            state="disabled",
-        )
-        self._log.grid(row=0, column=0, sticky="ew")
+    def _run_with_pointer(self, command: str) -> None:
+        if self._clock() >= self._input_ready_at:
+            self._run_command(command)
+
+    def _run_command(self, command: str) -> None:
+        if command == COMMAND_CLOSE_HELP:
+            self._help_visible = False
+            self._refresh_overlay()
+        elif command == COMMAND_START:
+            self._start_session()
+        elif command == COMMAND_RANDOM_SEED:
+            self._randomize_seed()
+        elif command.startswith(COMMAND_OPPONENT):
+            self._opponent = cast(OpponentName, command.removeprefix(COMMAND_OPPONENT))
+            self._refresh_overlay()
+        elif command == COMMAND_CONTINUE:
+            self._continue_after_round()
+        elif command == COMMAND_SHOW_TABLE:
+            self._viewing_table = True
+            self._renderer.update_options(
+                announcements=(), prompt=_RETURN_TO_RESULT_PROMPT
+            )
+            self._refresh_overlay()
+        elif command.startswith(COMMAND_WIN):
+            self._win_index = int(command.removeprefix(COMMAND_WIN))
+            self._refresh_overlay()
+        elif command == COMMAND_REPLAY_SEED:
+            self._seed_var.set(str(self._session_seed))
+            self._start_session()
+        elif command == COMMAND_NEW_SEED:
+            self._randomize_seed()
+            self._start_session()
+        elif command == COMMAND_MENU:
+            self._end_session()
+            self._show_menu()
+        else:
+            raise AssertionError(f"unknown command: {command}")
+
+    def _randomize_seed(self) -> None:
+        self._seed_var.set(str(random.randrange(_RANDOM_SEED_LIMIT)))
+
+    # -- 対局の開始と終了 ---------------------------------------------------
 
     def _start_session(self) -> None:
-        if self._bridge is not None:
-            return
         try:
             seed = int(self._seed_var.get().strip())
         except ValueError:
-            self._messagebox.showerror("入力エラー", "Seedは整数で入力してください。")
+            self._messagebox.showerror(
+                "入力エラー", "seed は整数で入力してください。", parent=self._root
+            )
             return
-        opponent_value = self._opponent_var.get()
-        if opponent_value not in OPPONENT_CHOICES:
-            self._messagebox.showerror("入力エラー", "Opponentを選択してください。")
-            return
-        opponent = cast(OpponentName, opponent_value)
-
-        self._set_setup_enabled(False)
-        clear_frame(self._actions)
-        self._ttk.Label(self._actions, text="engineを開始しています…").pack()
-        self._clear_log()
-        self._append_log(f"対局開始: Human EAST vs {opponent} x3 / seed={seed}")
-        self._status_var.set("engine実行中")
+        self._end_session()
+        self._session_seed = seed
+        self._menu_visible = False
+        self._match_result = None
+        self._refresh_overlay()
+        self._renderer.show_message(_START_MESSAGE)
+        self._renderer.canvas.focus_set()
+        self._shell.log.clear()
+        self._shell.log.append(f"対局開始: {self._opponent} ×3 / seed={seed}")
+        self._status_var.set(f"{self._opponent} ×3  /  seed {seed}")
+        self._leave_button.configure(state="normal")
         self._bridge = GuiSessionBridge()
         self._worker = threading.Thread(
             target=run_gui_worker,
-            kwargs={"bridge": self._bridge, "seed": seed, "opponent": opponent},
+            kwargs={"bridge": self._bridge, "seed": seed, "opponent": self._opponent},
             name="lisjong-play-engine",
             daemon=True,
         )
         self._worker.start()
 
-    def _poll_events(self) -> None:
-        bridge = self._bridge
-        if bridge is not None:
-            for event in bridge.drain_events():
-                self._handle_event(event)
-        self._root.after(self._POLL_INTERVAL_MS, self._poll_events)
-
-    def _handle_event(self, event: GuiEvent) -> None:
-        if isinstance(event, DecisionRequested):
-            automatic_index = _only_pass_option_index(event.actions)
-            if automatic_index is not None:
-                self._active_decision_id = event.request_id
-                self._choose_action(automatic_index)
-                return
-            self._render_board(event.board, event.actions)
-            self._render_actions(event)
-            self._status_var.set(f"あなたの操作: {event.board.decision_label}")
-            return
-        if isinstance(event, ProgressDelivered):
-            self._append_log(event.text)
-            return
-        if isinstance(event, RoundCompleted):
-            self._append_log(event.text, separator=True)
-            self._render_round_confirmation(event.confirmation_id)
-            self._messagebox.showinfo("局結果", event.text, parent=self._root)
-            return
-        if isinstance(event, MatchCompleted):
-            self._append_log(event.text, separator=True)
-            self._messagebox.showinfo("半荘結果", event.text, parent=self._root)
-            return
-        if isinstance(event, SessionFinished):
-            self._status_var.set("半荘が終了しました。")
-            self._end_session()
-            return
-        if isinstance(event, SessionFailed):
-            self._append_log(f"ERROR: {event.message}", separator=True)
-            self._messagebox.showerror("対局エラー", event.message)
-            self._status_var.set("対局はエラーで終了しました。")
-            self._end_session()
-            return
-        raise AssertionError(f"unknown GUI event: {type(event).__name__}")
-
-    def _render_board(
-        self, board: GuiBoardView, actions: Sequence[GuiActionView]
-    ) -> None:
-        self._board_renderer.render_board(
-            board,
-            actions,
-            seat_frames=self._seat_frames,
-            center=self._center,
-            hand=self._hand,
-        )
-
-    def _render_actions(self, event: DecisionRequested) -> None:
-        self._active_decision_id = event.request_id
-        clear_frame(self._actions)
-        non_hand_actions = _non_hand_actions(event.actions)
-        if not non_hand_actions:
-            self._ttk.Label(self._actions, text=_HAND_DISCARD_INSTRUCTION).pack()
-            return
-        for actions in _partition_action_rows(non_hand_actions):
-            row = self._ttk.Frame(self._actions)
-            row.pack(anchor="center")
-            for action in actions:
-                label, style, width = _action_button_attributes(action)
-                button = self._ttk.Button(
-                    row,
-                    text=label,
-                    width=width,
-                    style=style,
-                    command=lambda index=action.option_index: self._choose_action(
-                        index
-                    ),
-                )
-                button.pack(side="left", padx=3, pady=2)
-
-    def _choose_action(self, option_index: int) -> None:
-        bridge = self._bridge
-        request_id = self._active_decision_id
-        if bridge is None or request_id is None:
-            return
-        try:
-            bridge.choose_action(request_id, option_index)
-        except GuiBridgeError as error:
-            self._messagebox.showerror("操作エラー", str(error))
-            return
-        self._active_decision_id = None
-        clear_frame(self._actions)
-        self._ttk.Label(self._actions, text="AI / engineの進行を待っています…").pack()
-        self._status_var.set("engine実行中")
-
-    def _render_round_confirmation(self, confirmation_id: int | None) -> None:
-        self._active_decision_id = None
-        clear_frame(self._actions)
-        if confirmation_id is None:
-            self._ttk.Label(self._actions, text="半荘結果を集計しています…").pack()
-            return
-        self._ttk.Button(
-            self._actions,
-            text="次局へ",
-            style="Primary.TButton",
-            command=lambda: self._confirm_round(confirmation_id),
-        ).pack()
-        self._status_var.set("局結果を確認してください。")
-
-    def _confirm_round(self, confirmation_id: int) -> None:
-        bridge = self._bridge
-        if bridge is None:
-            return
-        try:
-            bridge.confirm_round(confirmation_id)
-        except GuiBridgeError as error:
-            self._messagebox.showerror("操作エラー", str(error))
-            return
-        clear_frame(self._actions)
-        self._ttk.Label(self._actions, text="次局を開始しています…").pack()
-        self._status_var.set("engine実行中")
-
-    def _append_log(self, text: str, *, separator: bool = False) -> None:
-        self._log.configure(state="normal")
-        if separator and self._log.index("end-1c") != "1.0":
-            self._log.insert("end", "\n")
-        self._log.insert("end", text.rstrip() + "\n")
-        self._log.see("end")
-        self._log.configure(state="disabled")
-
-    def _clear_log(self) -> None:
-        self._log.configure(state="normal")
-        self._log.delete("1.0", "end")
-        self._log.configure(state="disabled")
-
     def _end_session(self) -> None:
+        """待機中のworkerを解放し、対局ごとの表示状態を捨てる。"""
         if self._bridge is not None:
             self._bridge.close()
         self._bridge = None
         self._worker = None
-        self._active_decision_id = None
-        self._set_setup_enabled(True)
-        clear_frame(self._actions)
-        self._ttk.Label(self._actions, text="新しい半荘を開始できます").pack()
+        self._queue.clear()
+        self._playback.reset()
+        self._request = None
+        self._round_result = None
+        self._viewing_table = False
+        self._skipping = False
+        self._resume_at = 0.0
+        self._logged_round = ""
+        self._early_lines.clear()
 
-    def _set_setup_enabled(self, enabled: bool) -> None:
-        self._seed_entry.configure(state="normal" if enabled else "disabled")
-        self._opponent_box.configure(state="readonly" if enabled else "disabled")
-        self._start_button.configure(state="normal" if enabled else "disabled")
+    def _leave_session(self) -> None:
+        if self._bridge is None:
+            return
+        if not self._messagebox.askyesno(
+            "対局をやめる",
+            "この半荘を終了して、設定画面へ戻りますか？",
+            parent=self._root,
+        ):
+            return
+        self._end_session()
+        self._show_menu()
 
     def _close(self) -> None:
         if self._bridge is not None:
             self._bridge.close()
         self._root.destroy()
 
+    # -- eventの受け取りと演出 ----------------------------------------------
+
+    def _poll_events(self) -> None:
+        bridge = self._bridge
+        if bridge is not None:
+            for event in bridge.drain_events():
+                self._receive(event)
+            self._advance()
+        self._root.after(self._POLL_INTERVAL_MS, self._poll_events)
+
+    def _receive(self, event: GuiEvent) -> None:
+        """選択の余地がないパスにはすぐ答え、表示だけを順番待ちへ入れる。"""
+        self._queue.append(event)
+        if isinstance(event, DecisionRequested):
+            automatic = forced_pass(event.actions)
+            if automatic is not None:
+                self._answer(event, automatic)
+
+    def _advance(self) -> None:
+        """見せる間が過ぎた分だけ、順番待ちのeventを表示へ進める。"""
+        while (
+            self._queue
+            and self._round_result is None
+            and self._clock() >= self._resume_at
+        ):
+            self._present(self._queue.popleft())
+
+    def _hold(self, units: float) -> None:
+        seconds = 0.0 if self._skipping else units * self._seconds_per_discard()
+        self._resume_at = self._clock() + seconds
+
+    def _seconds_per_discard(self) -> float:
+        return dict(PLAYBACK_SPEEDS)[self._speed_var.get()]
+
+    def _present(self, event: GuiEvent | _RoundResultReady) -> None:
+        if isinstance(event, ProgressDelivered):
+            self._log_progress(event.text)
+            self._show_step(self._playback.progress(event.progress))
+            return
+        if isinstance(event, DecisionRequested):
+            self._present_decision(event)
+            return
+        if isinstance(event, RoundCompleted):
+            self._show_step(self._playback.round_end(event.result))
+            self._queue.appendleft(_RoundResultReady(event))
+            return
+        if isinstance(event, _RoundResultReady):
+            self._shell.log.append(event.event.text, separator=True)
+            self._round_result = event.event
+            self._win_index = 0
+            self._viewing_table = False
+            self._skipping = False
+            self._input_ready_at = self._clock() + _RESULT_GUARD_SECONDS
+            self._refresh_overlay()
+            return
+        if isinstance(event, MatchCompleted):
+            self._shell.log.append(event.text, separator=True)
+            self._match_result = event.result
+            self._input_ready_at = self._clock() + _RESULT_GUARD_SECONDS
+            self._refresh_overlay()
+            return
+        if isinstance(event, SessionFinished):
+            self._end_session()
+            self._leave_button.configure(state="disabled")
+            return
+        if isinstance(event, SessionFailed):
+            self._shell.log.append(f"ERROR: {event.message}", separator=True)
+            self._end_session()
+            self._messagebox.showerror("対局エラー", event.message, parent=self._root)
+            self._show_menu()
+            return
+        raise AssertionError(f"unknown GUI event: {type(event).__name__}")
+
+    def _show_step(self, step: PlaybackStep) -> None:
+        if step.board is not None:
+            self._renderer.render_board(
+                step.board, options=SceneOptions(announcements=step.announcements)
+            )
+        self._hold(step.hold)
+
+    def _present_decision(self, event: DecisionRequested) -> None:
+        self._log_round(event.board)
+        if forced_pass(event.actions) is not None:
+            # 答えは受け取った時点で返してある。正規の盤面だけを反映する。
+            self._show_step(self._playback.snapshot(event.board, own_decision=False))
+            return
+        step = self._playback.snapshot(event.board, own_decision=True)
+        automatic = automatic_choice(event.actions, self._automation())
+        if automatic is not None:
+            self._show_step(replace(step, hold=max(step.hold, 0.6)))
+            self._answer(event, automatic)
+            return
+        self._skipping = False
+        self._request = event
+        self._input_ready_at = self._clock() + _INPUT_GUARD_SECONDS
+        assert step.board is not None
+        self._renderer.render_board(
+            step.board,
+            event.actions,
+            options=SceneOptions(prompt=_PROMPTS.get(event.board.decision_label, "")),
+        )
+
+    def _log_progress(self, text: str) -> None:
+        """局の見出しは最初の盤面で分かるため、それより前の出来事は後ろへ回す。"""
+        line = text.removeprefix("進行: ")
+        if self._logged_round:
+            self._shell.log.append(line)
+        else:
+            self._early_lines.append(line)
+
+    def _log_round(self, board: GuiBoardView) -> None:
+        if self._logged_round:
+            return
+        self._logged_round = board.round_label
+        self._shell.log.append(f"── {board.round_label} ──", separator=True)
+        for line in self._early_lines:
+            self._shell.log.append(line)
+        self._early_lines.clear()
+
+    # -- 入力 ---------------------------------------------------------------
+
+    def _automation(self) -> AutomationSettings:
+        return AutomationSettings(
+            decline_calls=self._decline_var.get(), discard_drawn=self._drawn_var.get()
+        )
+
+    def _apply_automation(self) -> None:
+        """設定を変えた時点で待っている選択にも、すぐ適用する。"""
+        request = self._request
+        if request is not None:
+            automatic = automatic_choice(request.actions, self._automation())
+            if automatic is not None:
+                self._choose_action(automatic)
+
+    def _apply_confirmation(self) -> None:
+        self._renderer.confirm_discards = self._confirm_var.get()
+
+    def _answer(self, request: DecisionRequested, option_index: int) -> None:
+        bridge = self._bridge
+        if bridge is None:
+            return
+        try:
+            bridge.choose_action(request.request_id, option_index)
+        except GuiBridgeError as error:
+            self._messagebox.showerror("操作エラー", str(error), parent=self._root)
+
+    def _choose_action(self, option_index: int) -> None:
+        request = self._request
+        if request is None:
+            return
+        self._request = None
+        self._answer(request, option_index)
+        board = self._playback.board
+        if board is not None:
+            self._renderer.render_board(board)
+
+    def _select_with_pointer(self, option_index: int) -> None:
+        if self._clock() >= self._input_ready_at:
+            self._choose_action(option_index)
+
+    def _press(self, key: str) -> None:
+        """画面のbuttonに表示しているkeyと同じ選択肢だけを選ぶ。"""
+        request = self._request
+        if (
+            request is None
+            or self._renderer.overlay_visible
+            or self._clock() < self._input_ready_at
+        ):
+            return
+        for shown, action in action_keys(panel_actions(request.actions)):
+            if shown == key:
+                self._choose_action(action.option_index)
+                return
+
+    def _move(self, step: int) -> None:
+        if self._help_visible:
+            return
+        if self._menu_visible:
+            index = (OPPONENT_CHOICES.index(self._opponent) + step) % len(
+                OPPONENT_CHOICES
+            )
+            self._opponent = OPPONENT_CHOICES[index]
+            self._refresh_overlay()
+            return
+        result = self._round_result
+        if result is not None and not self._viewing_table:
+            if len(result.result.wins) > 1:
+                self._win_index = (self._win_index + step) % len(result.result.wins)
+                self._refresh_overlay()
+            return
+        if self._request is not None:
+            self._renderer.move_selection(step)
+
+    def _confirm(self) -> None:
+        if self._help_visible:
+            self._run_command(COMMAND_CLOSE_HELP)
+        elif self._menu_visible:
+            self._start_session()
+        elif self._match_result is not None:
+            if self._clock() >= self._input_ready_at:
+                self._run_command(COMMAND_NEW_SEED)
+        elif self._round_result is not None:
+            if self._viewing_table:
+                self._return_to_result()
+            elif self._clock() >= self._input_ready_at:
+                self._continue_after_round()
+        elif self._request is not None:
+            selected = self._renderer.selected_option
+            if selected is not None:
+                self._choose_action(selected)
+
+    def _escape(self) -> None:
+        if self._help_visible:
+            self._run_command(COMMAND_CLOSE_HELP)
+        else:
+            self._shell.leave_fullscreen()
+
+    def _advance_by_click(self) -> None:
+        if self._viewing_table:
+            self._return_to_result()
+        else:
+            self._fast_forward()
+
+    def _return_to_result(self) -> None:
+        self._viewing_table = False
+        self._refresh_overlay()
+
+    def _fast_forward(self) -> None:
+        """次に自分が選ぶ場面か局結果まで、演出の間を飛ばす。"""
+        if self._bridge is None or self._request is not None:
+            return
+        if self._renderer.overlay_visible or self._round_result is not None:
+            return
+        self._skipping = True
+        self._resume_at = 0.0
+        self._advance()
+
+    def _continue_after_round(self) -> None:
+        finished = self._round_result
+        if finished is None:
+            return
+        self._round_result = None
+        self._viewing_table = False
+        self._playback.reset()
+        self._logged_round = ""
+        self._resume_at = 0.0
+        self._refresh_overlay()
+        if finished.confirmation_id is not None:
+            self._renderer.show_message(_NEXT_ROUND_MESSAGE)
+            bridge = self._bridge
+            if bridge is not None:
+                try:
+                    bridge.confirm_round(finished.confirmation_id)
+                except GuiBridgeError as error:
+                    self._messagebox.showerror(
+                        "操作エラー", str(error), parent=self._root
+                    )
+
 
 def launch_gui(*, seed: int, opponent: OpponentName) -> None:
-    """Tk rootを生成し、desktop GUI prototypeを起動する。"""
+    """Tk rootを生成し、Human Play GUIを起動する。"""
     tk, ttk, messagebox, scrolledtext, _ = load_tk()
-    try:
-        root = tk.Tk()
-    except tk.TclError as error:
-        raise GuiUnavailableError(
-            "GUI displayを初期化できません。desktop sessionで実行してください。"
-        ) from error
+    root = open_root(tk, title="lisjong-play")
     _TkGuiApplication(
         root,
         tk=tk,
