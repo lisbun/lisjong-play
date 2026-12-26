@@ -94,6 +94,11 @@ _SUBJECT_RESULT_LABELS = {
     "draw": "流局",
 }
 
+_END_GAME_NOTE = (
+    "最終局の終了点は対局終了時の記録値です。"
+    "残った供託などの精算を含むかは確認できていません。"
+)
+
 
 class ReviewLoadError(PolicyInputProjectionError):
     """レビュー記録を安全に開けない場合。一部だけの表示には落とさない。"""
@@ -170,7 +175,11 @@ def _lookup(table: dict[Any, str], key: Any, context: str) -> str:
 
 
 def _label(category: str, rank: int, *, is_red: bool = False) -> str:
-    return tile_label(Tile(TileType(TileCategory(category), rank), is_red=is_red))
+    try:
+        tile = Tile(TileType(TileCategory(category), rank), is_red=is_red)
+    except (TypeError, ValueError) as error:
+        raise ReviewLoadError(f"未知の牌です: {category!r} {rank!r}") from error
+    return tile_label(tile)
 
 
 def _tile_value_label(value: dict[str, Any]) -> str:
@@ -331,6 +340,11 @@ def _round(answer: dict[str, Any], frames: Sequence[ReviewFrame]) -> ReviewRound
                 f"開始点: {_by_seat(answer['start_scores'])}",
                 f"終了点: {UNKNOWN if end is None else _by_seat(end)}",
                 f"対象席の収支（立直の供託を含む）: {delta}",
+                *(
+                    [_END_GAME_NOTE]
+                    if answer["end_scores_source"] == "end_game"
+                    else []
+                ),
             ]
         ),
         first_frame_index=next(
@@ -367,9 +381,16 @@ def _summary_text(
     return "\n".join(lines)
 
 
+def _revision(source: Any, key: str) -> str:
+    """readerは`runtime`の中身を検証しないため、文字列でなければ「不明」とする。"""
+    value = source.get(key) if isinstance(source, dict) else None
+    return value if isinstance(value, str) else UNKNOWN
+
+
 def _source_text(document: dict[str, Any]) -> str:
     game, source, policy = document["game"], document["source"], document["policy"]
     terms = source["license"]
+    runtime = document["runtime"]
     return "\n".join(
         [
             terms["attribution"],
@@ -385,6 +406,9 @@ def _source_text(document: dict[str, Any]) -> str:
             f"牌譜のSHA-256: {source['log_sha256']}",
             f"参考AI: {policy['catalog_identity']}（{policy['policy_class']}）",
             policy["note"],
+            f"参考AIの設定のdigest: {policy['configuration_digest']}",
+            f"lisjong: {_revision(runtime.get('dependencies'), 'lisjong')}",
+            f"lisjong-arena: {_revision(runtime, 'arena_revision')}",
             f"1判断の時間上限: {document['evaluation']['time_limit_ms']:,}ms",
         ]
     )

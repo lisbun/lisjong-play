@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import os
 import re
 import subprocess
 import sys
@@ -92,6 +93,26 @@ class ReviewTimelineTest(unittest.TestCase):
             [("P1", ("5sr",)), ("P3", ("5sr",)), ("P4", ("5sr",))],
         )
 
+    def test_end_game_scores_carry_their_reservation(self) -> None:
+        note = "精算を含むかは確認できていません"
+        source = record()
+        source.document["answers"]["rounds"][1].update(
+            end_scores=[33000, 17000, 25000, 25000],
+            end_scores_source="end_game",
+            subject_score_delta=0,
+        )
+        first, last = build_review_timeline(source).rounds
+        self.assertNotIn(note, first.detail_text)
+        self.assertIn(note, last.detail_text)
+        self.assertNotIn(note, self.timeline.rounds[1].detail_text)
+
+    def test_unreadable_runtime_is_shown_as_unknown(self) -> None:
+        source = record()
+        source.document["runtime"] = {"dependencies": "new"}
+        text = build_review_timeline(source).source_text
+        self.assertIn("lisjong: 不明", text)
+        self.assertIn("lisjong-arena: 不明", text)
+
     def test_unresolved_decisions_are_reported(self) -> None:
         source = record()
         source.document["unresolved"] = {"synthetic": 2}
@@ -183,6 +204,9 @@ class ReviewHtmlTest(unittest.TestCase):
             "合成の再配布条件",
             "https://riichi.dev/terms",
             "synthetic-policy",
+            "synthetic-digest",
+            "synthetic-lisjong",
+            "synthetic-arena",
         ):
             self.assertIn(expected, text)
         for word in ("悪手", "ミス", "正着", "最善"):
@@ -213,6 +237,51 @@ class ReviewCliTest(unittest.TestCase):
         self.assertEqual(self.output.read_text(encoding="utf-8"), "keep")
         self.assertEqual(self._main("--overwrite"), 0)
         self.assertEqual(self.output.read_text(encoding="utf-8"), first)
+
+    def _assert_record_is_kept(self, record_path: Path, *arguments: str) -> None:
+        before = self.path.read_bytes()
+        self.lines.clear()
+        code = main(
+            [str(record_path), *arguments, "--overwrite"],
+            writer=self.lines.append,
+            timeline_loader=lambda path: load_review_timeline(
+                path, loader=lambda _path: record()
+            ),
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertIn("入力のレビュー記録と同じfile", self.lines[0])
+
+    def test_overwrite_never_replaces_the_record_itself(self) -> None:
+        self.path.write_text("original", encoding="utf-8")
+        relative = os.path.join(self.path.parent, "missing", "..", self.path.name)
+        (self.path.parent / "missing").mkdir()
+        self._assert_record_is_kept(self.path, "-o", str(self.path))
+        self._assert_record_is_kept(self.path, "-o", relative)
+
+    def test_overwrite_never_replaces_a_record_named_html(self) -> None:
+        self.path = self.path.with_suffix(".html")
+        self.path.write_text("original", encoding="utf-8")
+        self._assert_record_is_kept(self.path)
+
+    def test_overwrite_never_replaces_an_alias_of_the_record(self) -> None:
+        self.path.write_text("original", encoding="utf-8")
+        for name, link in (("hard", os.link), ("symbolic", os.symlink)):
+            with self.subTest(name):
+                alias = self.path.with_name(f"{name}.html")
+                try:
+                    link(self.path, alias)
+                except OSError as error:
+                    self.skipTest(f"linkを作れない環境: {error}")
+                self._assert_record_is_kept(self.path, "-o", str(alias))
+                self._assert_record_is_kept(alias, "-o", str(self.path))
+
+    def test_overwrite_still_replaces_another_file(self) -> None:
+        self.path.write_text("original", encoding="utf-8")
+        self.output.write_text("old", encoding="utf-8")
+        self.assertEqual(self._main("--overwrite"), 0)
+        self.assertIn("<!DOCTYPE html>", self.output.read_text(encoding="utf-8"))
+        self.assertEqual(self.path.read_text(encoding="utf-8"), "original")
 
     def test_a_rejected_record_writes_nothing(self) -> None:
         def reject(_path):
@@ -253,6 +322,19 @@ class ArenaReaderContractTest(unittest.TestCase):
                 self._write({**document(), **change})
                 lines: list[str] = []
                 self.assertEqual(main([str(self.path)], writer=lines.append), 1)
+                self.assertFalse(default_output_path(self.path).exists())
+
+    def test_unknown_effective_tiles_are_explained(self) -> None:
+        # Arenaのreaderは、有効牌の種類と数字の範囲までは検査しない。
+        for change in ({"category": "new"}, {"rank": 10}):
+            with self.subTest(change):
+                value = document()
+                discards = value["decisions"][0]["efficiency"]["discards"]
+                discards[0]["effective_tiles"][0].update(change)
+                self._write(value)
+                lines: list[str] = []
+                self.assertEqual(main([str(self.path)], writer=lines.append), 1)
+                self.assertIn("未知の牌", lines[0])
                 self.assertFalse(default_output_path(self.path).exists())
 
     def test_works_when_native_modules_cannot_be_loaded(self) -> None:

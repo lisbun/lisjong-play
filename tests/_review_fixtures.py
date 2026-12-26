@@ -251,11 +251,14 @@ def record() -> SimpleNamespace:
             "policy": {
                 "catalog_identity": "synthetic-policy",
                 "configuration": {},
-                "configuration_digest": "0",
+                "configuration_digest": "synthetic-digest",
                 "note": "参考意見",
                 "policy_class": "SyntheticPolicy",
             },
-            "runtime": {"lisjong": "synthetic"},
+            "runtime": {
+                "arena_revision": "synthetic-arena",
+                "dependencies": {"lisjong": "synthetic-lisjong"},
+            },
             "schema": "lisjong-arena-riichilab-seat-review",
             "schema_version": 1,
             "source": {

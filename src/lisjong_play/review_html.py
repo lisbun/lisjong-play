@@ -79,6 +79,18 @@ def default_output_path(record_path: str | Path) -> Path:
     return Path(record_path).with_suffix(".html")
 
 
+def _require_other_file(record_path: Path, output: Path) -> None:
+    """出力先が入力の記録自身なら、--overwriteがあっても拒否する。
+
+    記録は再生成に費用がかかる原本なので、出力の置き換えの許可とは分ける。
+    `samefile`は相対path、symlink、hard link、大文字小文字の違いも同じfileと見る。
+    """
+    if record_path.exists() and output.exists() and output.samefile(record_path):
+        raise ReplayHtmlOutputError(
+            f"出力先が入力のレビュー記録と同じfileです(-oで別の出力先を指定してください): {output}"
+        )
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="lisjong-play-review-html",
@@ -107,8 +119,11 @@ def main(
     timeline_loader: Callable[[str], ReviewTimeline] = load_review_timeline,
 ) -> int:
     args = _parser().parse_args(argv)
-    output = default_output_path(args.path) if args.output is None else args.output
+    output = (
+        default_output_path(args.path) if args.output is None else Path(args.output)
+    )
     try:
+        _require_other_file(Path(args.path), output)
         html = render_review_html(timeline_loader(args.path))
         write_replay_html(html, output, overwrite=args.overwrite)
     except ReviewLoadError as error:

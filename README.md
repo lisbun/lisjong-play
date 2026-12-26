@@ -160,6 +160,7 @@ py -3.14 -m venv .venv-review
 - Filters cover discards, calls, riichi, passes, and rounds in which the subject dealt in. A decision matches when either the actual or the reference action is of that kind.
 - Opponents' hands are hidden until requested, and are hidden again on every move to another decision.
 - Values absent from the record are shown as 不明, never as 0.
+- `--overwrite` never replaces the input record itself, even through another path or a link to it.
 - Without `-o`, the file is written beside the record, which Arena keeps outside Git. The HTML contains the game's data: do not commit it, and follow the license and redistribution terms shown on the page before sharing it.
 
 ## Spectator GUI
