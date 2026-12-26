@@ -137,6 +137,31 @@ lisjong-play-replay-html path\to\record-bundle
 
 Without `-o`, the file is written to `<record directory name>.html` in the current directory. An existing file is not replaced unless `--overwrite` is given. The page has the same navigation, shortcuts, and seat selection as the Tk viewer and shows exactly the facts the Tk viewer shows; a record the strict loader rejects produces no file.
 
+## RiichiLab game review
+
+One seat of a finished RiichiLab game can be reviewed decision by decision in a self-contained HTML file. The input is a review record made by [`lisjong-arena`](https://github.com/lisbun/lisjong-arena/blob/9701da62a2f4875a5379ba9731d92ee92e483c80/docs/riichilab-review.md) (`python -m lisjong_arena.riichilab_review build`); this command does not fetch games, rebuild hands, or run a Policy.
+
+```powershell
+python -m lisjong_play.review_html path\to\<uuid>-seat0.json
+lisjong-play-review-html path\to\<uuid>-seat0.json -o review.html
+```
+
+**Setup.** The Arena revision pinned in `pyproject.toml` predates the review record, so the command stops with an explanation in the normal environment. Raising that pin would also change the Policies used by the RiichiLab live viewer and require the native lisjong wheel. Use a separate environment instead; reading a record needs neither RiichiEnv nor any native module:
+
+```powershell
+py -3.14 -m venv .venv-review
+.venv-review\Scripts\python -m pip install "setuptools==80.9.0"
+.venv-review\Scripts\python -m pip install --no-deps -r requirements-review.txt
+.venv-review\Scripts\python -m pip install --no-deps --no-build-isolation -e .
+.venv-review\Scripts\python -m lisjong_play.review_html path\to\<uuid>-seat0.json
+```
+
+- The page shows the actual action, the reference AI's action, recorded shanten / ukeire and their difference, each round's result, and a list of decisions where the reference AI chose another action. A different action is not presented as a mistake, and decisions without an evaluation are listed separately from matching ones.
+- Filters cover discards, calls, riichi, passes, and rounds in which the subject dealt in. A decision matches when either the actual or the reference action is of that kind.
+- Opponents' hands are hidden until requested, and are hidden again on every move to another decision.
+- Values absent from the record are shown as 不明, never as 0.
+- Without `-o`, the file is written beside the record, which Arena keeps outside Git. The HTML contains the game's data: do not commit it, and follow the license and redistribution terms shown on the page before sharing it.
+
 ## Spectator GUI
 
 A live AI x4 hanchan can be watched without any human seat:

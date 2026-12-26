@@ -51,6 +51,7 @@ Human Play GUI          implemented
 Replay Viewer           implemented
 Spectator GUI           implemented
 RiichiLab live viewer   implemented (Tk and browser)
+RiichiLab game review   implemented (static HTML)
 ```
 
 The four GUI surfaces are distinct presentation **sources** over one shared board presentation:
@@ -224,6 +225,21 @@ ReplayTimeline -> ReplayController (per-frame position / round targets / speed i
 - Round navigation targets, position text, and speed intervals are precomputed with `ReplayController`, so the page script only moves a cursor and draws. It never computes legality, scoring, or progression.
 - The page references no external resource (a `default-src 'none'` CSP is set). Record strings are escaped inside the JSON payload and inserted into the DOM as text only.
 - Strict-load failures and unknown tile labels fail closed without writing a file. An existing output file is replaced only with `--overwrite`.
+
+### RiichiLab game review export
+
+`lisjong_play.review_source` projects one Arena seat-review record (lisjong-arena #663), and `lisjong_play.review_html` writes it as one HTML file:
+
+```text
+review record JSON -> lisjong_arena.riichilab_review.record (strict reader)
+                   -> ReviewTimeline -> html_board + replay_html file writer -> single HTML file
+```
+
+- Arena owns the schema, reconstruction, shanten / ukeire, and the reference Policy's choice. Play only subtracts two recorded values and counts decisions.
+- The board is built from the subject's `PolicyInput` alone. Opponents' hands stay in a separate field and are drawn only after a user action, per decision.
+- `exact`, `same_tile`, `different`, and "not evaluated" stay distinct. `different` is not a judgement of quality.
+- Unknown formats or values, and rounds that do not match their decisions, write no file.
+- The reader is imported when a record is opened. `requirements-review.txt` pins a separate environment for it, because the `pyproject.toml` pins also select the live viewer's Policies. CI runs the reader contract tests in that environment, without RiichiEnv or the native lisjong module.
 
 ### Replay information boundary
 
