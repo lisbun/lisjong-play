@@ -1,0 +1,6 @@
+# 対局レビュー専用環境(README「RiichiLab game review」)。`pip install --no-deps -r`で使う。
+# pyproject.tomlのpinとは別の組で、対局・live viewerの環境には入れない。
+# lisjong / lisjong-engineは、このArena revisionのpyproject.tomlと同じrevisionにする。
+lisjong @ git+https://github.com/lisbun/lisjong.git@c0bf758d30696296839d67bad9ad4b95b4385651
+lisjong-engine @ git+https://github.com/lisbun/lisjong-engine.git@91af75e3aa11520c3b0543719dc74bb4c517ee06
+lisjong-arena @ git+https://github.com/lisbun/lisjong-arena.git@9701da62a2f4875a5379ba9731d92ee92e483c80
